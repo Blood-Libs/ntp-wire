@@ -1,0 +1,566 @@
+/// RFC 7822 NTP Extension Fields, RFC 8915 Network Time Security (NTS) wire framing,
+/// Legacy MAC disambiguation (RFC 7822 §7.5), zero-allocation `ExtFieldIter`,
+/// `NtpPacketView`, and stream-framing `NtpPacketIter`.
+namespace ntp_wire
+
+// ---------------------------------------------------------------------------
+// 1. Extension Field & MAC Wire Constants (RFC 7822 / RFC 8915 / IANA)
+// ---------------------------------------------------------------------------
+
+/// RFC 8915 §5.3: NTS Unique Identifier extension field type (`0x0104`).
+pub const EXT_UNIQUE_IDENTIFIER: u16 = 0x0104u16
+/// RFC 8915 §5.4: NTS Cookie extension field type (`0x0204`).
+pub const EXT_NTS_COOKIE: u16 = 0x0204u16
+/// RFC 8915 §5.5: NTS Cookie Placeholder extension field type (`0x0304`).
+pub const EXT_NTS_COOKIE_PLACEHOLDER: u16 = 0x0304u16
+/// RFC 8915 §5.6: NTS Authenticator and Encrypted Extension Fields (`0x0404`).
+pub const EXT_NTS_AUTHENTICATOR: u16 = 0x0404u16
+/// RFC 7822 / IANA: No-Operation Request (`0x0200`).
+pub const EXT_NO_OPERATION: u16 = 0x0200u16
+/// RFC 7822 / IANA: No-Operation Response (`0x8200`).
+pub const EXT_NO_OPERATION_RESPONSE: u16 = 0x8200u16
+/// RFC 7822 / IANA: No-Operation Error Response (`0xC200`).
+pub const EXT_NO_OPERATION_ERROR: u16 = 0xC200u16
+/// Padding extension field (`0xF501`, draft-ietf-ntp-ntpv5 / `ntpd-rs`).
+pub const EXT_PADDING: u16 = 0xF501u16
+
+/// Extension field header size (`field_type: u16` + `field_length: u16` = 4 octets).
+pub const EXT_HEADER_LEN: u64 = 4u64
+/// Minimum unencrypted NTPv4 extension field length when followed by a >=12B MAC or another EF (RFC 7822 §7.5.1.2).
+pub const EXT_MIN_LEN_WITH_MAC: u16 = 16u16
+/// Minimum length of the final NTPv4 extension field when followed by a 4-byte crypto-NAK (`24 + 4 = 28 > 24`).
+pub const EXT_MIN_LEN_LAST_WITH_NAK: u16 = 24u16
+/// Minimum length of the final NTPv4 extension field when no MAC follows (RFC 7822 §7.5.1.4).
+pub const EXT_MIN_LEN_LAST_NO_MAC: u16 = 28u16
+/// Minimum length of an inner extension field inside NTS AEAD plaintext (RFC 8915 §5.5).
+pub const EXT_MIN_LEN_ENCRYPTED: u16 = 4u16
+
+/// Maximum legacy MAC size in octets (RFC 7822 §7.5: 24B SHA-1, 20B MD5/AES-CMAC, 4B crypto-NAK).
+pub const MAC_MAX_LEN: u64 = 24u64
+/// 4-byte RFC 5905 crypto-NAK length (`key_id = 0`, 0-byte digest).
+pub const MAC_CRYPTO_NAK_LEN: u64 = 4u64
+/// 12-byte legacy NTPv3 DES MAC length (`key_id` + 8-byte digest).
+pub const MAC_DES_LEN: u64 = 12u64
+/// 20-byte RFC 5905 MD5 / RFC 8573 AES-CMAC length (`key_id` + 16-byte digest).
+pub const MAC_MD5_LEN: u64 = 20u64
+/// 24-byte SHA-1 MAC length (`key_id` + 20-byte digest).
+pub const MAC_SHA1_LEN: u64 = 24u64
+
+// ---------------------------------------------------------------------------
+// 2. ExtFieldType & LegacyMacView
+// ---------------------------------------------------------------------------
+
+/// Classification of a 16-bit NTP Extension Field `Field Type` code.
+@derive(Copy, Eq, Show)
+pub enum ExtFieldType {
+    /// `0x0104`: RFC 8915 §5.3 Unique Identifier.
+    UniqueIdentifier
+    /// `0x0204`: RFC 8915 §5.4 NTS Cookie.
+    NtsCookie
+    /// `0x0304`: RFC 8915 §5.5 NTS Cookie Placeholder.
+    NtsCookiePlaceholder
+    /// `0x0404`: RFC 8915 §5.6 NTS Authenticator and Encrypted Extension Fields.
+    NtsAuthenticator
+    /// `0x0200`: RFC 7822 No-Operation Request.
+    NoOperation
+    /// `0x8200`: RFC 7822 No-Operation Response.
+    NoOperationResponse
+    /// `0xC200`: RFC 7822 No-Operation Error.
+    NoOperationError
+    /// `0xF501`: Padding extension field.
+    Padding
+    /// Unrecognized extension field type code preserved verbatim.
+    Unknown { pub raw: u16 }
+}
+
+/// Decodes a raw 16-bit `Field Type` into `ExtFieldType`.
+@inline(always)
+pub fn ExtFieldType.from_u16(v: u16) -> ExtFieldType {
+    match v {
+        0x0104u16 => .UniqueIdentifier,
+        0x0204u16 => .NtsCookie,
+        0x0304u16 => .NtsCookiePlaceholder,
+        0x0404u16 => .NtsAuthenticator,
+        0x0200u16 => .NoOperation,
+        0x8200u16 => .NoOperationResponse,
+        0xC200u16 => .NoOperationError,
+        0xF501u16 => .Padding,
+        raw => .Unknown { raw },
+    }
+}
+
+/// Encodes `ExtFieldType` back to its 16-bit wire code.
+@inline(always)
+pub fn ExtFieldType.to_u16(t: ExtFieldType) -> u16 {
+    match t {
+        .UniqueIdentifier => EXT_UNIQUE_IDENTIFIER,
+        .NtsCookie => EXT_NTS_COOKIE,
+        .NtsCookiePlaceholder => EXT_NTS_COOKIE_PLACEHOLDER,
+        .NtsAuthenticator => EXT_NTS_AUTHENTICATOR,
+        .NoOperation => EXT_NO_OPERATION,
+        .NoOperationResponse => EXT_NO_OPERATION_RESPONSE,
+        .NoOperationError => EXT_NO_OPERATION_ERROR,
+        .Padding => EXT_PADDING,
+        .Unknown { raw } => raw,
+    }
+}
+
+/// Kind of legacy symmetric-key Message Authentication Code (RFC 5905 / RFC 7822 / RFC 8573).
+@derive(Copy, Eq, Show)
+pub enum MacKind {
+    /// 4-octet crypto-NAK (`key_id: u32`, 0-byte digest).
+    CryptoNak
+    /// 12-octet legacy NTPv3 DES MAC (`key_id: u32` + 8-byte digest).
+    Des
+    /// 20-octet MD5 or AES-CMAC (`key_id: u32` + 16-byte digest).
+    Md5OrAesCmac
+    /// 24-octet SHA-1 MAC (`key_id: u32` + 20-byte digest).
+    Sha1
+}
+
+/// Zero-copy view of a trailing legacy NTP MAC (`key_id: u32` + `digest: [u8]`).
+@derive(Copy)
+pub struct LegacyMacView {
+    pub key_id: u32
+    pub digest: [u8]
+    pub kind: MacKind
+}
+
+/// Total wire length of the legacy MAC (`4 + digest.len()`).
+@inline(always)
+pub fn LegacyMacView.wire_len(m: LegacyMacView) -> u64 {
+    4u64 + m.digest.len()
+}
+
+/// Parses a legacy MAC slice (`4`, `12`, `20`, or `24` bytes) with zero allocations.
+@inline(always)
+pub fn parse_legacy_mac(buf: [u8]) -> LegacyMacView fails { NtpError } {
+    let n: u64 = buf.len()
+    let kind: MacKind = match n {
+        4u64 => .CryptoNak,
+        12u64 => .Des,
+        20u64 => .Md5OrAesCmac,
+        24u64 => .Sha1,
+        _ => fail .InvalidMacLength { length: n },
+    }
+    let key_id: u32 = read_u32_be(buf, 0u64)
+    LegacyMacView {
+        key_id,
+        digest: buf[4u64..n],
+        kind,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. RawExtFieldView, NtsAuthenticatorView & TypedExtFieldView (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Zero-copy view of a single raw RFC 7822 NTP Extension Field.
+///
+/// `value` is the body slice excluding the 4-byte header (and including any
+/// RFC 7822 trailing zero-padding octets).
+@derive(Copy)
+pub struct RawExtFieldView {
+    pub field_type_raw: u16
+    pub field_type: ExtFieldType
+    pub value: [u8]
+}
+
+/// Total wire length of this extension field (`4 + value.len()`).
+@inline(always)
+pub fn RawExtFieldView.wire_len(ef: RawExtFieldView) -> u64 {
+    EXT_HEADER_LEN + ef.value.len()
+}
+
+/// Zero-copy decoded view of RFC 8915 §5.6 `NTS Authenticator and Encrypted Extension Fields` (`0x0404`).
+///
+/// Wire layout of `value`:
+/// - `bytes[0..2]`: `nonce_len: u16` (BE)
+/// - `bytes[2..4]`: `ciphertext_len: u16` (BE)
+/// - `bytes[4..4 + nonce_len]`: `nonce`
+/// - zero padding to next 4-byte boundary (`nonce_pad_len = align4(nonce_len) - nonce_len`)
+/// - `bytes[ct_start..ct_start + ciphertext_len]`: `ciphertext`
+/// - `bytes[ct_start + ciphertext_len..value.len()]`: trailing padding (4-byte alignment + RFC 7822 min size)
+@derive(Copy)
+pub struct NtsAuthenticatorView {
+    pub nonce_len: u16
+    pub ciphertext_len: u16
+    pub nonce: [u8]
+    pub ciphertext: [u8]
+    pub nonce_padding: [u8]
+    pub trailing_padding: [u8]
+}
+
+/// Decodes the body of an `NTS_AUTHENTICATOR (0x0404)` extension field (zero allocation).
+pub fn NtsAuthenticatorView.parse(body: [u8]) -> NtsAuthenticatorView fails { NtpError } {
+    let n: u64 = body.len()
+    if n < 4u64 {
+        fail .MalformedNtsAuthenticator { nonce_len: 0u16, ciphertext_len: 0u16, body_len: n }
+    }
+    let nonce_len: u16 = read_u16_be(body, 0u64)
+    let ciphertext_len: u16 = read_u16_be(body, 2u64)
+    let nonce_len_u64: u64 = nonce_len.to_u64()
+    let padded_nonce: u64 = align4_u16_to_u64(nonce_len)
+    let ct_len_u64: u64 = ciphertext_len.to_u64()
+
+    let nonce_end: u64 = 4u64 + nonce_len_u64
+    let ct_start: u64 = 4u64 + padded_nonce
+    let ct_end: u64 = ct_start + ct_len_u64
+
+    if ct_end > n {
+        fail .MalformedNtsAuthenticator { nonce_len, ciphertext_len, body_len: n }
+    }
+
+    NtsAuthenticatorView {
+        nonce_len,
+        ciphertext_len,
+        nonce: body[4u64..nonce_end],
+        ciphertext: body[ct_start..ct_end],
+        nonce_padding: body[nonce_end..ct_start],
+        trailing_padding: body[ct_end..n],
+    }
+}
+
+/// Zero-copy typed decoding of an RFC 7822 / RFC 8915 Extension Field.
+@derive(Copy)
+pub enum TypedExtFieldView {
+    /// RFC 8915 §5.3 Unique Identifier (`0x0104`).
+    UniqueIdentifier { pub id: [u8] }
+    /// RFC 8915 §5.4 NTS Cookie (`0x0204`).
+    NtsCookie { pub cookie: [u8] }
+    /// RFC 8915 §5.5 NTS Cookie Placeholder (`0x0304`, validated all-zero body).
+    NtsCookiePlaceholder { pub cookie_len: u16 }
+    /// RFC 8915 §5.6 NTS Authenticator and Encrypted Extension Fields (`0x0404`).
+    NtsAuthenticator(NtsAuthenticatorView)
+    /// RFC 7822 No-Operation (`0x0200` / `0x8200` / `0xC200`).
+    NoOperation { pub field_type: u16, pub payload: [u8] }
+    /// Padding extension field (`0xF501`); `wire_len` is `4 + value.len()`.
+    Padding { pub wire_len: u64 }
+    /// Unknown extension field preserved verbatim as `(field_type, value)`.
+    Unknown { pub field_type: u16, pub value: [u8] }
+}
+
+/// Decodes a `RawExtFieldView` into its typed RFC 7822 / RFC 8915 representation (zero allocation).
+pub fn RawExtFieldView.decode(ef: RawExtFieldView) -> TypedExtFieldView fails { NtpError } {
+    match ef.field_type {
+        .UniqueIdentifier => .UniqueIdentifier { id: ef.value },
+        .NtsCookie => .NtsCookie { cookie: ef.value },
+        .NtsCookiePlaceholder => {
+            if !slice_is_all_zero(ef.value) {
+                fail .MalformedCookiePlaceholder
+            }
+            .NtsCookiePlaceholder { cookie_len: ef.value.len().to_u16() }
+        }
+        .NtsAuthenticator => {
+            let auth: NtsAuthenticatorView = NtsAuthenticatorView.parse(ef.value)?
+            .NtsAuthenticator(auth)
+        }
+        .NoOperation | .NoOperationResponse | .NoOperationError => {
+            .NoOperation { field_type: ef.field_type_raw, payload: ef.value }
+        }
+        .Padding => .Padding { wire_len: ef.wire_len() },
+        .Unknown { raw } => .Unknown { field_type: raw, value: ef.value },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Alloc ExtFieldIter (RFC 7822 Wire & RFC 8915 Decrypted Plaintext)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` cursor iterating RFC 7822 / RFC 8915 Extension Fields.
+@derive(Copy)
+pub struct ExtFieldIter {
+    priv buf: [u8]
+    priv pos: u64
+    priv min_len: u16
+}
+
+/// Creates an `ExtFieldIter` over a pre-separated NTPv4 extension-field region
+/// (minimum 16 bytes per field, 4-byte aligned, per RFC 7822 §7.5).
+@inline(always)
+pub fn ExtFieldIter.new(ext_bytes: [u8]) -> ExtFieldIter {
+    ExtFieldIter { buf: ext_bytes, pos: 0u64, min_len: EXT_MIN_LEN_WITH_MAC }
+}
+
+/// Creates an `ExtFieldIter` over decrypted NTS AEAD plaintext inner extension fields
+/// (RFC 8915 §5.5: inner fields may be as short as 4 octets, still 4-byte aligned).
+@inline(always)
+pub fn ExtFieldIter.new_decrypted(plaintext: [u8]) -> ExtFieldIter {
+    ExtFieldIter { buf: plaintext, pos: 0u64, min_len: EXT_MIN_LEN_ENCRYPTED }
+}
+
+/// Returns the number of unconsumed bytes remaining in the iterator.
+@inline(always)
+pub fn ExtFieldIter.remaining(it: ExtFieldIter) -> u64 {
+    it.buf.len() - it.pos
+}
+
+/// Returns `true` when all bytes have been consumed.
+@inline(always)
+pub fn ExtFieldIter.is_empty(it: ExtFieldIter) -> bool {
+    it.pos >= it.buf.len()
+}
+
+/// Advances the iterator by one extension field, enforcing 4-byte alignment,
+/// minimum field length, and exact slice bounds (zero allocation).
+@inline(always)
+pub fn ExtFieldIter.next(mut it: ExtFieldIter) -> Option<RawExtFieldView> fails { NtpError } {
+    let total: u64 = it.buf.len()
+    if it.pos == total {
+        return .None
+    }
+    let rem: u64 = total - it.pos
+    if rem < EXT_HEADER_LEN {
+        fail .Truncated { needed: EXT_HEADER_LEN, available: rem }
+    }
+    let field_type_raw: u16 = read_u16_be(it.buf, it.pos)
+    let len_u16: u16 = read_u16_be(it.buf, it.pos + 2u64)
+    if len_u16 < it.min_len {
+        fail .InvalidExtFieldLength {
+            field_type: field_type_raw,
+            length: len_u16,
+            min_required: it.min_len,
+        }
+    }
+    if (len_u16 & 3u16) != 0u16 {
+        fail .UnalignedExtFieldLength { field_type: field_type_raw, length: len_u16 }
+    }
+    let len: u64 = len_u16.to_u64()
+    if len > rem {
+        fail .TruncatedExtField {
+            field_type: field_type_raw,
+            declared: len_u16,
+            available: rem,
+        }
+    }
+    let val_start: u64 = it.pos + EXT_HEADER_LEN
+    let val_end: u64 = it.pos + len
+    it.pos = val_end
+    .Some(RawExtFieldView {
+        field_type_raw,
+        field_type: ExtFieldType.from_u16(field_type_raw),
+        value: it.buf[val_start..val_end],
+    })
+}
+
+/// Advances and decodes the next extension field directly into `TypedExtFieldView`.
+@inline(always)
+pub fn ExtFieldIter.next_typed(mut it: ExtFieldIter) -> Option<TypedExtFieldView> fails { NtpError } {
+    let .Some(raw) = it.next()? else { return .None }
+    .Some(raw.decode()?)
+}
+
+// ---------------------------------------------------------------------------
+// 5. NtpPacketView & parse_packet (Strict RFC 5905 + RFC 7822 §7.5)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` view of a parsed and RFC 7822 §7.5 validated
+/// NTPv3 or NTPv4 packet, cleanly separating the 48B header, extension-field
+/// region, and optional legacy MAC.
+@derive(Copy)
+pub struct NtpPacketView {
+    pub header: NtpHeader
+    pub raw: [u8]
+    pub ext_bytes: [u8]
+    pub ext_count: u64
+    pub mac: Option<LegacyMacView>
+}
+
+/// Returns a zero-alloc `ExtFieldIter` over the packet's validated extension fields.
+@inline(always)
+pub fn NtpPacketView.extensions(pkt: NtpPacketView) -> ExtFieldIter {
+    ExtFieldIter.new(pkt.ext_bytes)
+}
+
+/// Returns `true` if the packet carries one or more RFC 7822 extension fields.
+@inline(always)
+pub fn NtpPacketView.has_extensions(pkt: NtpPacketView) -> bool {
+    pkt.ext_count > 0u64
+}
+
+/// Returns `true` if the packet carries a trailing legacy MAC.
+@inline(always)
+pub fn NtpPacketView.has_mac(pkt: NtpPacketView) -> bool {
+    pkt.mac.is_some()
+}
+
+/// Total wire length of the packet in octets.
+@inline(always)
+pub fn NtpPacketView.wire_len(pkt: NtpPacketView) -> u64 {
+    pkt.raw.len()
+}
+
+/// Parses a single NTPv3 or NTPv4 packet from `buf` with strict RFC 7822 §7.5
+/// extension-field vs legacy-MAC disambiguation (zero allocation):
+///
+/// - `buf.len() < 48`: fails `Truncated`.
+/// - `buf.len() == 48`: fast path — header only, no extensions, no MAC.
+/// - **NTPv3 (`version == 3`)**: trailing bytes `buf[48..]` MUST be a valid legacy
+///   MAC (`4`, `12`, `20`, or `24` bytes); `> 24` trailing bytes fails `ExtensionNotAllowedInV3`.
+/// - **NTPv4 (`version == 4`)**: scans extension fields while `remaining > 24`
+///   (`MAC_MAX_LEN`, per RFC 7822 §7.5). Every extension field MUST have
+///   `field_len >= 16`, `field_len % 4 == 0`, and `field_len <= remaining`.
+///   Notice that when the last extension field consumes to the exact end of the
+///   packet (no MAC), `remaining > 24` and `field_len % 4 == 0` automatically
+///   enforces RFC 7822 §7.5.1.4's `>= 28`-octet minimum! Any remaining `1..=24`
+///   octets after the extension fields MUST be a valid legacy MAC (`4`, `12`, `20`,
+///   or `24` bytes), else fails `InvalidMacLength`.
+pub fn parse_packet(buf: [u8]) -> NtpPacketView fails { NtpError } {
+    let header: NtpHeader = NtpHeader.parse(buf)?
+    let total: u64 = buf.len()
+
+    // Fast path: standard 48-byte packet with no extensions or MAC.
+    if total == NTP_HEADER_LEN {
+        return NtpPacketView {
+            header,
+            raw: buf,
+            ext_bytes: buf[NTP_HEADER_LEN..NTP_HEADER_LEN],
+            ext_count: 0u64,
+            mac: .None,
+        }
+    }
+
+    let trailer_len: u64 = total - NTP_HEADER_LEN
+
+    // NTPv3 does not have RFC 7822 extension fields — trailing bytes can only be a MAC.
+    if header.version == .V3 {
+        if trailer_len > MAC_MAX_LEN {
+            fail .ExtensionNotAllowedInV3
+        }
+        let mac: LegacyMacView = parse_legacy_mac(buf[NTP_HEADER_LEN..total])?
+        return NtpPacketView {
+            header,
+            raw: buf,
+            ext_bytes: buf[NTP_HEADER_LEN..NTP_HEADER_LEN],
+            ext_count: 0u64,
+            mac: .Some(mac),
+        }
+    }
+
+    // NTPv4: RFC 7822 §7.5 disambiguation (cutoff = MAC_MAX_LEN = 24 octets).
+    let pos: u64 = NTP_HEADER_LEN
+    let ext_count: u64 = 0u64
+    while total - pos > MAC_MAX_LEN {
+        let rem: u64 = total - pos
+        let field_type_raw: u16 = read_u16_be(buf, pos)
+        let len_u16: u16 = read_u16_be(buf, pos + 2u64)
+        if len_u16 < EXT_MIN_LEN_WITH_MAC {
+            fail .InvalidExtFieldLength {
+                field_type: field_type_raw,
+                length: len_u16,
+                min_required: EXT_MIN_LEN_WITH_MAC,
+            }
+        }
+        if (len_u16 & 3u16) != 0u16 {
+            fail .UnalignedExtFieldLength { field_type: field_type_raw, length: len_u16 }
+        }
+        let len: u64 = len_u16.to_u64()
+        if len > rem {
+            fail .TruncatedExtField {
+                field_type: field_type_raw,
+                declared: len_u16,
+                available: rem,
+            }
+        }
+        pos += len
+        ext_count += 1u64
+    }
+
+    let ext_bytes: [u8] = buf[NTP_HEADER_LEN..pos]
+    let mac: Option<LegacyMacView> = if pos == total {
+        .None
+    } else {
+        .Some(parse_legacy_mac(buf[pos..total])?)
+    }
+
+    NtpPacketView {
+        header,
+        raw: buf,
+        ext_bytes,
+        ext_count,
+        mac,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 6. Stream Framing Iterators (`NtpPacketIter`, `NtpFixedPacketIter`)
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` stream iterator over `u16 LE` length-prefixed
+/// NTPv3 / NTPv4 packets (`[len_lo, len_hi, packet_bytes[len]]*`).
+@derive(Copy)
+pub struct NtpPacketIter {
+    priv buf: [u8]
+    priv pos: u64
+}
+
+/// Creates a length-prefixed (`u16 LE`) `NtpPacketIter` at the start of `stream`.
+@inline(always)
+pub fn NtpPacketIter.new(stream: [u8]) -> NtpPacketIter {
+    NtpPacketIter { buf: stream, pos: 0u64 }
+}
+
+/// Returns remaining unconsumed bytes in the stream.
+@inline(always)
+pub fn NtpPacketIter.remaining(it: NtpPacketIter) -> u64 {
+    it.buf.len() - it.pos
+}
+
+/// Returns `true` when the stream has been completely consumed.
+@inline(always)
+pub fn NtpPacketIter.is_empty(it: NtpPacketIter) -> bool {
+    it.pos >= it.buf.len()
+}
+
+/// Advances the stream by one `u16 LE` length-prefixed NTP packet (zero allocation).
+@inline(always)
+pub fn NtpPacketIter.next(mut it: NtpPacketIter) -> Option<NtpPacketView> fails { NtpError } {
+    let total: u64 = it.buf.len()
+    if it.pos == total {
+        return .None
+    }
+    let rem: u64 = total - it.pos
+    if rem < 2u64 {
+        fail .Truncated { needed: 2u64, available: rem }
+    }
+    let plen: u64 = std.bytes.load_u16_le(it.buf, it.pos).to_u64()
+    if plen == 0u64 || plen > rem - 2u64 {
+        fail .Truncated { needed: if plen == 0u64 { NTP_HEADER_LEN } else { plen }, available: rem - 2u64 }
+    }
+    let start: u64 = it.pos + 2u64
+    let end: u64 = start + plen
+    let pkt: NtpPacketView = parse_packet(it.buf[start..end])?
+    it.pos = end
+    .Some(pkt)
+}
+
+/// Zero-allocation `@derive(Copy)` iterator over back-to-back 48-byte fixed NTP packets.
+@derive(Copy)
+pub struct NtpFixedPacketIter {
+    priv buf: [u8]
+    priv pos: u64
+}
+
+/// Creates an `NtpFixedPacketIter` over concatenated 48-byte NTP packets.
+@inline(always)
+pub fn NtpFixedPacketIter.new(stream: [u8]) -> NtpFixedPacketIter {
+    NtpFixedPacketIter { buf: stream, pos: 0u64 }
+}
+
+/// Advances by one 48-byte NTP packet.
+@inline(always)
+pub fn NtpFixedPacketIter.next(mut it: NtpFixedPacketIter) -> Option<NtpPacketView> fails { NtpError } {
+    let total: u64 = it.buf.len()
+    if it.pos == total {
+        return .None
+    }
+    let rem: u64 = total - it.pos
+    if rem < NTP_HEADER_LEN {
+        fail .Truncated { needed: NTP_HEADER_LEN, available: rem }
+    }
+    let start: u64 = it.pos
+    let end: u64 = start + NTP_HEADER_LEN
+    let pkt: NtpPacketView = parse_packet(it.buf[start..end])?
+    it.pos = end
+    .Some(pkt)
+}

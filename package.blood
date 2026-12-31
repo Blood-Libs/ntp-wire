@@ -1,0 +1,13 @@
+/// Pure Blood zero-allocation RFC 5905 (NTPv3/NTPv4), RFC 7822 (NTP Extension
+/// Fields), and RFC 8915 (Network Time Security — NTS) binary wire codec,
+/// exact Q32.32/Q16.16 fixed-point & 128-bit offset/delay/distance engine,
+/// zero-alloc Extension Field & stream iterators, and canonical zero-alloc
+/// (`SliceNtpWriter`) and growable (`NtpWriter`) wire writers over `[u8]`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ntp_wire"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

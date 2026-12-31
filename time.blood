@@ -1,0 +1,965 @@
+/// RFC 5905 NTP Time & Exact Fixed-Point Arithmetic:
+/// - `Int128`: exact signed two's-complement 128-bit integer (zero overflow in
+///   offset, round-trip delay, root distance, and multi-era nanosecond math)
+/// - `NtpTimestamp`: 64-bit Q32.32 fixed-point (`seconds: u32` since NTP era
+///   epoch 1900-01-01 + `fraction: u32` in `2^-32 s`), era-wrapping arithmetic
+///   with `NtpDuration`, and exact `to_unix_nanos(era)` / `from_unix_nanos`
+/// - `NtpDuration`: signed 64-bit Q32.32 fixed-point interval (`i64`)
+/// - `NtpShort`: 32-bit unsigned Q16.16 fixed-point (`root_delay`, `root_dispersion`)
+/// - `log2` poll/precision conversions and RFC 5905 §8 / §11.1 clock offset (`theta`),
+///   round-trip delay (`delta`), and root synchronization distance (`lambda`)
+namespace ntp_wire
+
+/// Seconds between the NTP Era 0 epoch (`1900-01-01T00:00:00Z`) and the Unix
+/// epoch (`1970-01-01T00:00:00Z`): `(70 * 365 + 17) * 86400 = 2_208_988_800`.
+pub const NTP_UNIX_EPOCH_OFFSET: u64 = 2_208_988_800u64
+
+/// Duration of one 32-bit NTP era in seconds (`2^32 = 4_294_967_296`).
+pub const NTP_ERA_SECONDS: u64 = 4_294_967_296u64
+
+/// Nanoseconds per second (`1_000_000_000`).
+pub const NANOS_PER_SEC: u64 = 1_000_000_000u64
+
+/// Microseconds per second (`1_000_000`).
+pub const MICROS_PER_SEC: u64 = 1_000_000u64
+
+/// RFC 5905 §7.2 maximum root dispersion (`MAXDISP = 16 s`) in Q16.16 `NtpShort`.
+pub const NTP_MAXDISP_SHORT: u32 = 0x0010_0000u32
+
+/// RFC 5905 §7.2 minimum dispersion increment (`MINDISP = 0.005 s`) in Q32.32 `NtpDuration`.
+/// `floor(0.005 * 2^32) = 21_474_836`.
+pub const NTP_MINDISP_RAW: i64 = 21_474_836i64
+
+/// RFC 5905 §7.2 clock frequency tolerance `PHI = 15 ppm` (15e-6 s/s).
+pub const NTP_PHI_PPM: u32 = 15u32
+
+// ---------------------------------------------------------------------------
+// 1. Int128 — Exact Two's-Complement Signed 128-Bit Integer (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Exact signed 128-bit two's-complement integer (`hi * 2^64 + lo`).
+///
+/// Guarantees zero intermediate overflow in RFC 5905 offset `((t2-t1)+(t3-t4))/2`,
+/// round-trip delay `(t4-t1)-(t3-t2)`, PPM dispersion scaling, and multi-era
+/// Unix nanosecond conversions.
+@derive(Copy, Eq, Show)
+pub struct Int128 {
+    pub hi: i64
+    pub lo: u64
+}
+
+/// Returns `0` as `Int128`.
+@inline(always)
+pub fn Int128.zero() -> Int128 {
+    Int128 { hi: 0i64, lo: 0u64 }
+}
+
+/// Constructs an `Int128` from signed high 64 bits and unsigned low 64 bits.
+@inline(always)
+pub fn Int128.from_parts(hi: i64, lo: u64) -> Int128 {
+    Int128 { hi, lo }
+}
+
+/// Sign-extends an `i64` into `Int128`.
+@inline(always)
+pub fn Int128.from_i64(v: i64) -> Int128 {
+    let hi: i64 = if v < 0i64 { -1i64 } else { 0i64 }
+    Int128 { hi, lo: v.to_u64() }
+}
+
+/// Zero-extends a `u64` into a non-negative `Int128`.
+@inline(always)
+pub fn Int128.from_u64(v: u64) -> Int128 {
+    Int128 { hi: 0i64, lo: v }
+}
+
+/// Returns `true` if `v == 0`.
+@inline(always)
+pub fn Int128.is_zero(v: Int128) -> bool {
+    v.hi == 0i64 && v.lo == 0u64
+}
+
+/// Returns `true` if `v < 0`.
+@inline(always)
+pub fn Int128.is_neg(v: Int128) -> bool {
+    v.hi < 0i64
+}
+
+/// Wrapping two's-complement negation (`-v`).
+@inline(always)
+@overflow(wrap)
+pub fn Int128.neg(v: Int128) -> Int128 {
+    let inv_lo: u64 = v.lo ^ std.u64.MAX
+    let inv_hi: u64 = v.hi.to_u64() ^ std.u64.MAX
+    let new_lo: u64 = inv_lo + 1u64
+    let carry: u64 = if new_lo == 0u64 { 1u64 } else { 0u64 }
+    Int128 { hi: (inv_hi + carry).to_i64(), lo: new_lo }
+}
+
+/// Wrapping two's-complement addition (`a + b`).
+@inline(always)
+@overflow(wrap)
+pub fn Int128.add(a: Int128, b: Int128) -> Int128 {
+    let lo: u64 = a.lo + b.lo
+    let carry: u64 = if lo < a.lo { 1u64 } else { 0u64 }
+    let hi: i64 = (a.hi.to_u64() + b.hi.to_u64() + carry).to_i64()
+    Int128 { hi, lo }
+}
+
+/// Wrapping two's-complement subtraction (`a - b`).
+@inline(always)
+@overflow(wrap)
+pub fn Int128.sub(a: Int128, b: Int128) -> Int128 {
+    let lo: u64 = a.lo - b.lo
+    let borrow: u64 = if a.lo < b.lo { 1u64 } else { 0u64 }
+    let hi: i64 = (a.hi.to_u64() - b.hi.to_u64() - borrow).to_i64()
+    Int128 { hi, lo }
+}
+
+/// Exact 64×64 -> 128-bit unsigned multiplication returning `Int128` (non-negative when `< 2^127`).
+@overflow(wrap)
+pub fn Int128.mul_u64_u64(a: u64, b: u64) -> Int128 {
+    let a_lo: u64 = a & 0xFFFF_FFFFu64
+    let a_hi: u64 = a >> 32u64
+    let b_lo: u64 = b & 0xFFFF_FFFFu64
+    let b_hi: u64 = b >> 32u64
+
+    let p0: u64 = a_lo * b_lo
+    let p1: u64 = a_lo * b_hi
+    let p2: u64 = a_hi * b_lo
+    let p3: u64 = a_hi * b_hi
+
+    let mid1: u64 = (p0 >> 32u64) + (p1 & 0xFFFF_FFFFu64) + (p2 & 0xFFFF_FFFFu64)
+    let lo: u64 = (p0 & 0xFFFF_FFFFu64) | (mid1 << 32u64)
+    let hi: u64 = p3 + (p1 >> 32u64) + (p2 >> 32u64) + (mid1 >> 32u64)
+    Int128 { hi: hi.to_i64(), lo }
+}
+
+/// Exact signed `i64 * u64 -> Int128`.
+@overflow(wrap)
+pub fn Int128.mul_i64_u64(a: i64, b: u64) -> Int128 {
+    if a < 0i64 {
+        let mag: u64 = (0u64 - a.to_u64())
+        Int128.mul_u64_u64(mag, b).neg()
+    } else {
+        Int128.mul_u64_u64(a.to_u64(), b)
+    }
+}
+
+/// Arithmetic right shift by 1 bit (`floor(v / 2)`).
+@inline(always)
+@overflow(wrap)
+pub fn Int128.ashr1(v: Int128) -> Int128 {
+    let low_from_hi: u64 = (v.hi.to_u64() & 1u64) << 63u64
+    let lo: u64 = (v.lo >> 1u64) | low_from_hi
+    let hi: i64 = v.hi >> 1i64
+    Int128 { hi, lo }
+}
+
+/// Signed division by 2 rounding toward zero (exact for all `i64 + i64` sums).
+@inline(always)
+pub fn Int128.div_by_2_trunc(v: Int128) -> Int128 {
+    if v.hi < 0i64 {
+        v.neg().ashr1().neg()
+    } else {
+        v.ashr1()
+    }
+}
+
+/// Signed ordering comparison of two `Int128` values.
+@inline(always)
+pub fn Int128.cmp(a: Int128, b: Int128) -> Ordering {
+    if a.hi < b.hi {
+        return .Less
+    }
+    if a.hi > b.hi {
+        return .Greater
+    }
+    if a.lo < b.lo {
+        .Less
+    } else if a.lo > b.lo {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Narrowing conversion to `i64`, failing with `TimestampOverflow` if out of `i64` range.
+@inline(always)
+pub fn Int128.to_i64_checked(v: Int128) -> i64 fails { NtpError } {
+    let signed_lo: i64 = v.lo.to_i64()
+    let expected_hi: i64 = if signed_lo < 0i64 { -1i64 } else { 0i64 }
+    if v.hi != expected_hi {
+        fail .TimestampOverflow
+    }
+    signed_lo
+}
+
+/// Saturating conversion to `i64`.
+@inline(always)
+pub fn Int128.to_i64_saturating(v: Int128) -> i64 {
+    let signed_lo: i64 = v.lo.to_i64()
+    let expected_hi: i64 = if signed_lo < 0i64 { -1i64 } else { 0i64 }
+    if v.hi == expected_hi {
+        signed_lo
+    } else if v.hi < 0i64 {
+        std.i64.MIN
+    } else {
+        std.i64.MAX
+    }
+}
+
+/// Divides a non-negative `Int128` (`v.hi >= 0`, `v.hi < d`) by a positive `u32`
+/// divisor `d`, returning `(quotient_u64, remainder_u32)`.
+pub fn Int128.div_rem_u32_nonneg(v: Int128, d: u32) -> (u64, u32) fails { NtpError } {
+    if v.hi < 0i64 || d == 0u32 {
+        fail .IntegerOverflow
+    }
+    let du: u64 = d.to_u64()
+    let hi_u: u64 = v.hi.to_u64()
+    if hi_u >= du {
+        fail .IntegerOverflow
+    }
+    let w2: u64 = hi_u & 0xFFFF_FFFFu64
+    let w1: u64 = v.lo >> 32u64
+    let w0: u64 = v.lo & 0xFFFF_FFFFu64
+
+    let n1: u64 = (w2 << 32u64) | w1
+    let q1: u64 = n1 / du
+    let r1: u64 = n1 % du
+    let n0: u64 = (r1 << 32u64) | w0
+    let q0: u64 = n0 / du
+    let r0: u64 = n0 % du
+    ((q1 << 32u64) | q0, r0.to_u32())
+}
+
+// ---------------------------------------------------------------------------
+// 2. NtpShort — 32-Bit Unsigned Q16.16 Fixed-Point Seconds (RFC 5905 §6)
+// ---------------------------------------------------------------------------
+
+/// 32-bit unsigned Q16.16 NTP Short Format (`seconds: u16` + `fraction: u16` in `2^-16 s`).
+///
+/// Used in `root_delay` and `root_dispersion` header fields (resolution ~15.26 µs,
+/// range `[0, 65535.99998]` seconds).
+@derive(Copy, Eq, Show)
+pub struct NtpShort {
+    pub seconds: u16
+    pub fraction: u16
+}
+
+/// Returns `0.0` seconds in `NtpShort`.
+@inline(always)
+pub fn NtpShort.zero() -> NtpShort {
+    NtpShort { seconds: 0u16, fraction: 0u16 }
+}
+
+/// Constructs an `NtpShort` from 16-bit integer seconds and 16-bit fraction (`2^-16 s`).
+@inline(always)
+pub fn NtpShort.new(seconds: u16, fraction: u16) -> NtpShort {
+    NtpShort { seconds, fraction }
+}
+
+/// Unpacks a raw big-endian 32-bit Q16.16 value into `NtpShort`.
+@inline(always)
+pub fn NtpShort.from_raw(raw: u32) -> NtpShort {
+    NtpShort {
+        seconds: (raw >> 16u32).to_u16(),
+        fraction: (raw & 0xFFFFu32).to_u16(),
+    }
+}
+
+/// Packs `NtpShort` into its 32-bit unsigned Q16.16 representation.
+@inline(always)
+pub fn NtpShort.to_raw(s: NtpShort) -> u32 {
+    (s.seconds.to_u32() << 16u32) | s.fraction.to_u32()
+}
+
+/// Reads an `NtpShort` from big-endian bytes at `buf[at..at+4]`.
+@inline(always)
+pub fn NtpShort.from_be_bytes(buf: [u8], at: u64) -> NtpShort fails { NtpError } {
+    if at > buf.len() || buf.len() - at < 4u64 {
+        fail .Truncated { needed: 4u64, available: if at >= buf.len() { 0u64 } else { buf.len() - at } }
+    }
+    NtpShort.from_raw(read_u32_be(buf, at))
+}
+
+/// Writes `NtpShort` as 4 big-endian bytes at `dst[at..at+4]`.
+@inline(always)
+pub fn NtpShort.write_be_bytes(s: NtpShort, mut dst: [u8], at: u64) fails { NtpError } {
+    if at > dst.len() || dst.len() - at < 4u64 {
+        fail .BufferTooSmall { needed: 4u64, available: if at >= dst.len() { 0u64 } else { dst.len() - at } }
+    }
+    store_u32_be(mut dst, at, s.to_raw())
+}
+
+/// Widens `NtpShort` (Q16.16) exactly to `NtpDuration` (Q32.32: `raw << 16`).
+@inline(always)
+pub fn NtpShort.to_duration(s: NtpShort) -> NtpDuration {
+    NtpDuration { raw: s.to_raw().to_u64().to_i64() << 16i64 }
+}
+
+/// Converts a non-negative `NtpDuration` to `NtpShort`, clamping negatives to `0`
+/// and values `>= 65536 s` to `NtpShort { seconds: 65535, fraction: 65535 }`.
+@inline(always)
+pub fn NtpShort.from_duration_saturating(d: NtpDuration) -> NtpShort {
+    if d.raw <= 0i64 {
+        return NtpShort.zero()
+    }
+    let max_short_in_q32: i64 = 0x0000_FFFF_FFFF_FFFFi64
+    if d.raw >= max_short_in_q32 {
+        return NtpShort.from_raw(0xFFFF_FFFFu32)
+    }
+    NtpShort.from_raw(((d.raw.to_u64() >> 16u64) & 0xFFFF_FFFFu64).to_u32())
+}
+
+/// Converts `NtpShort` to whole nanoseconds (exact integer floor).
+@inline(always)
+pub fn NtpShort.to_nanos(s: NtpShort) -> u64 {
+    let sec_ns: u64 = s.seconds.to_u64() * NANOS_PER_SEC
+    let frac_ns: u64 = (s.fraction.to_u64() * NANOS_PER_SEC) >> 16u64
+    sec_ns + frac_ns
+}
+
+/// Converts `NtpShort` to whole microseconds (exact integer floor).
+@inline(always)
+pub fn NtpShort.to_micros(s: NtpShort) -> u64 {
+    let sec_us: u64 = s.seconds.to_u64() * MICROS_PER_SEC
+    let frac_us: u64 = (s.fraction.to_u64() * MICROS_PER_SEC) >> 16u64
+    sec_us + frac_us
+}
+
+/// Constructs `NtpShort` from microseconds (saturating at `65535.99998 s`).
+pub fn NtpShort.from_micros(us: u64) -> NtpShort {
+    let secs: u64 = us / MICROS_PER_SEC
+    if secs >= 65536u64 {
+        return NtpShort.from_raw(0xFFFF_FFFFu32)
+    }
+    let rem_us: u64 = us % MICROS_PER_SEC
+    let frac: u64 = ((rem_us << 16u64) + 500_000u64) / MICROS_PER_SEC
+    if frac >= 65536u64 {
+        if secs == 65535u64 {
+            return NtpShort.from_raw(0xFFFF_FFFFu32)
+        }
+        return NtpShort.new((secs + 1u64).to_u16(), 0u16)
+    }
+    NtpShort.new(secs.to_u16(), frac.to_u16())
+}
+
+/// Converts `NtpShort` to floating-point seconds (`raw / 65536.0`).
+@inline(always)
+pub fn NtpShort.to_seconds_f64(s: NtpShort) -> f64 {
+    s.to_raw().to_f64() / 65536.0f64
+}
+
+// ---------------------------------------------------------------------------
+// 3. NtpDuration — Signed 64-Bit Q32.32 Fixed-Point Interval (RFC 5905)
+// ---------------------------------------------------------------------------
+
+/// Signed 64-bit Q32.32 fixed-point duration (`raw` in `2^-32 s` ticks, ~232.83 ps).
+///
+/// Represents signed intervals in `[-2^31 s, +2^31 s)` (~±68 years), matching
+/// `ntpd-rs` `NtpDuration` semantics with saturating addition/subtraction.
+@derive(Copy, Eq, Show)
+pub struct NtpDuration {
+    pub raw: i64
+}
+
+/// Zero duration (`0.0 s`).
+@inline(always)
+pub fn NtpDuration.zero() -> NtpDuration {
+    NtpDuration { raw: 0i64 }
+}
+
+/// Wraps a raw signed Q32.32 `i64` tick count.
+@inline(always)
+pub fn NtpDuration.from_raw(raw: i64) -> NtpDuration {
+    NtpDuration { raw }
+}
+
+/// Returns the raw signed Q32.32 `i64` tick count.
+@inline(always)
+pub fn NtpDuration.to_raw(d: NtpDuration) -> i64 {
+    d.raw
+}
+
+/// Returns `true` if `d == 0`.
+@inline(always)
+pub fn NtpDuration.is_zero(d: NtpDuration) -> bool {
+    d.raw == 0i64
+}
+
+/// Returns `true` if `d < 0`.
+@inline(always)
+pub fn NtpDuration.is_negative(d: NtpDuration) -> bool {
+    d.raw < 0i64
+}
+
+/// Constructs `NtpDuration` from integer seconds (`i32`) and sub-second nanoseconds (`< 10^9`).
+/// Note: for negative durations, `seconds` is the floor second and `nanos` adds positively
+/// (e.g. `-0.5 s` is `seconds = -1, nanos = 500_000_000`), matching `as_seconds_nanos()`.
+@overflow(wrap)
+pub fn NtpDuration.from_seconds_nanos(seconds: i32, nanos: u32) -> NtpDuration fails { NtpError } {
+    if nanos >= 1_000_000_000u32 {
+        fail .InvalidNanos { nanos }
+    }
+    let frac: u64 = ((nanos.to_u64() << 32u64) + 999_999_999u64) / NANOS_PER_SEC
+    let hi: u64 = (seconds.to_i64().to_u64() << 32u64)
+    NtpDuration { raw: (hi | (frac & 0xFFFF_FFFFu64)).to_i64() }
+}
+
+/// Constructs `NtpDuration` from signed nanoseconds (exact to `2^-32 s` resolution,
+/// saturating if `|nanos| >= 2^31 * 10^9`).
+@overflow(wrap)
+pub fn NtpDuration.from_nanos(nanos: i64) -> NtpDuration {
+    let max_pos_ns: i64 = 2_147_483_647_999_999_999i64
+    let min_neg_ns: i64 = -2_147_483_648_000_000_000i64
+    if nanos >= max_pos_ns {
+        return NtpDuration { raw: std.i64.MAX }
+    }
+    if nanos <= min_neg_ns {
+        return NtpDuration { raw: std.i64.MIN }
+    }
+    let neg: bool = nanos < 0i64
+    let mag: u64 = if neg { 0u64 - nanos.to_u64() } else { nanos.to_u64() }
+    let secs: u64 = mag / NANOS_PER_SEC
+    let rem_ns: u64 = mag % NANOS_PER_SEC
+    let frac: u64 = ((rem_ns << 32u64) + 999_999_999u64) / NANOS_PER_SEC
+    let mag_raw: u64 = (secs << 32u64) + frac
+    if neg {
+        NtpDuration { raw: (0u64 - mag_raw).to_i64() }
+    } else {
+        NtpDuration { raw: mag_raw.to_i64() }
+    }
+}
+
+/// Converts `NtpDuration` to signed nanoseconds (truncated symmetrically toward zero;
+/// exact for all `NtpDuration` values without overflow, including `i64::MIN`).
+@overflow(wrap)
+pub fn NtpDuration.to_nanos(d: NtpDuration) -> i64 {
+    let neg: bool = d.raw < 0i64
+    let mag: u64 = if neg { 0u64 - d.raw.to_u64() } else { d.raw.to_u64() }
+    let secs: u64 = mag >> 32u64
+    let frac: u64 = mag & 0xFFFF_FFFFu64
+    let mag_ns: u64 = secs * NANOS_PER_SEC + ((frac * NANOS_PER_SEC) >> 32u64)
+    if neg {
+        (0u64 - mag_ns).to_i64()
+    } else {
+        mag_ns.to_i64()
+    }
+}
+
+/// Converts `NtpDuration` to signed microseconds (truncated symmetrically toward zero).
+@overflow(wrap)
+pub fn NtpDuration.to_micros(d: NtpDuration) -> i64 {
+    let neg: bool = d.raw < 0i64
+    let mag: u64 = if neg { 0u64 - d.raw.to_u64() } else { d.raw.to_u64() }
+    let secs: u64 = mag >> 32u64
+    let frac: u64 = mag & 0xFFFF_FFFFu64
+    let mag_us: u64 = secs * MICROS_PER_SEC + ((frac * MICROS_PER_SEC) >> 32u64)
+    if neg {
+        (0u64 - mag_us).to_i64()
+    } else {
+        mag_us.to_i64()
+    }
+}
+
+/// Converts `NtpDuration` to signed nanoseconds rounded to the nearest nanosecond
+/// (half-up symmetrically on magnitude).
+@overflow(wrap)
+pub fn NtpDuration.to_nanos_rounded(d: NtpDuration) -> i64 {
+    let neg: bool = d.raw < 0i64
+    let mag: u64 = if neg { 0u64 - d.raw.to_u64() } else { d.raw.to_u64() }
+    let secs: u64 = mag >> 32u64
+    let frac: u64 = mag & 0xFFFF_FFFFu64
+    let mag_ns: u64 = secs * NANOS_PER_SEC + ((frac * NANOS_PER_SEC + 0x8000_0000u64) >> 32u64)
+    if neg {
+        (0u64 - mag_ns).to_i64()
+    } else {
+        mag_ns.to_i64()
+    }
+}
+
+/// Converts `NtpDuration` to signed microseconds rounded to the nearest microsecond
+/// (half-up symmetrically on magnitude).
+@overflow(wrap)
+pub fn NtpDuration.to_micros_rounded(d: NtpDuration) -> i64 {
+    let neg: bool = d.raw < 0i64
+    let mag: u64 = if neg { 0u64 - d.raw.to_u64() } else { d.raw.to_u64() }
+    let secs: u64 = mag >> 32u64
+    let frac: u64 = mag & 0xFFFF_FFFFu64
+    let mag_us: u64 = secs * MICROS_PER_SEC + ((frac * MICROS_PER_SEC + 0x8000_0000u64) >> 32u64)
+    if neg {
+        (0u64 - mag_us).to_i64()
+    } else {
+        mag_us.to_i64()
+    }
+}
+
+/// Returns `(floor_seconds: i32, subsec_nanos: u32)` with `0 <= subsec_nanos < 10^9`,
+/// matching `ntpd-rs` `NtpDuration::as_seconds_nanos()`.
+@inline(always)
+@overflow(wrap)
+pub fn NtpDuration.as_seconds_nanos(d: NtpDuration) -> (i32, u32) {
+    let secs: i32 = (d.raw >> 32i64).to_i32()
+    let frac: u64 = d.raw.to_u64() & 0xFFFF_FFFFu64
+    let nanos: u32 = ((frac * NANOS_PER_SEC) >> 32u64).to_u32()
+    (secs, nanos)
+}
+
+/// Converts `NtpDuration` to floating-point seconds (`raw / 2^32`).
+@inline(always)
+pub fn NtpDuration.to_seconds_f64(d: NtpDuration) -> f64 {
+    d.raw.to_f64() / 4294967296.0f64
+}
+
+/// Saturating addition of two `NtpDuration` values.
+@inline(always)
+pub fn NtpDuration.saturating_add(a: NtpDuration, b: NtpDuration) -> NtpDuration {
+    let sum: Int128 = Int128.from_i64(a.raw).add(Int128.from_i64(b.raw))
+    NtpDuration { raw: sum.to_i64_saturating() }
+}
+
+/// Saturating subtraction of two `NtpDuration` values (`a - b`).
+@inline(always)
+pub fn NtpDuration.saturating_sub(a: NtpDuration, b: NtpDuration) -> NtpDuration {
+    let diff: Int128 = Int128.from_i64(a.raw).sub(Int128.from_i64(b.raw))
+    NtpDuration { raw: diff.to_i64_saturating() }
+}
+
+/// Saturating negation (`-d`, clamping `i64::MIN` to `i64::MAX`).
+@inline(always)
+pub fn NtpDuration.saturating_neg(d: NtpDuration) -> NtpDuration {
+    if d.raw == std.i64.MIN {
+        NtpDuration { raw: std.i64.MAX }
+    } else {
+        NtpDuration { raw: 0i64 - d.raw }
+    }
+}
+
+/// Saturating absolute value (`|d|`, clamping `|i64::MIN|` to `i64::MAX`).
+@inline(always)
+pub fn NtpDuration.abs_saturating(d: NtpDuration) -> NtpDuration {
+    if d.raw < 0i64 { d.saturating_neg() } else { d }
+}
+
+/// Exact division by 2 truncating toward zero.
+@inline(always)
+pub fn NtpDuration.div_2(d: NtpDuration) -> NtpDuration {
+    NtpDuration { raw: d.raw / 2i64 }
+}
+
+/// Signed ordering comparison of two `NtpDuration` values.
+@inline(always)
+pub fn NtpDuration.cmp(a: NtpDuration, b: NtpDuration) -> Ordering {
+    if a.raw < b.raw {
+        .Less
+    } else if a.raw > b.raw {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Interprets an NTP signed `log2` exponent (`poll` or `precision`) as `2^exp` seconds
+/// in Q32.32 `NtpDuration` (matching `ntpd-rs` `NtpDuration::from_exponent`).
+///
+/// - `exp > 30` saturates to `i64::MAX` (`~2^31 s`).
+/// - `0 <= exp <= 30` shifts `1 << (32 + exp)`.
+/// - `-32 <= exp < 0` shifts `1 << (32 + exp)`.
+/// - `exp < -32` underflows to `0`.
+pub fn NtpDuration.from_log2(exp: i8) -> NtpDuration {
+    if exp > 30i8 {
+        return NtpDuration { raw: std.i64.MAX }
+    }
+    if exp < -32i8 {
+        return NtpDuration.zero()
+    }
+    let shift: u64 = (32i32 + exp.to_i32()).to_u64()
+    NtpDuration { raw: (1u64 << shift).to_i64() }
+}
+
+/// Converts a poll exponent `poll: i8` (`2^poll` seconds) to whole seconds (`u64`),
+/// returning `0` for negative exponents and saturating at `u64::MAX` for `poll >= 64`.
+pub fn log2_poll_seconds(poll: i8) -> u64 {
+    if poll < 0i8 {
+        return 0u64
+    }
+    if poll >= 64i8 {
+        return std.u64.MAX
+    }
+    1u64 << poll.to_u64()
+}
+
+/// Converts a signed NTP `log2` precision exponent (e.g. `-20` for ~954 ns)
+/// to nanoseconds rounded to the nearest integer (saturating for `precision >= 34`).
+pub fn log2_precision_nanos(precision: i8) -> u64 {
+    if precision >= 34i8 {
+        return std.u64.MAX
+    }
+    if precision >= 0i8 {
+        let shift: u64 = precision.to_u64()
+        let max_s: u64 = std.u64.MAX >> shift
+        if NANOS_PER_SEC > max_s {
+            return std.u64.MAX
+        }
+        return NANOS_PER_SEC << shift
+    }
+    let neg_shift: u64 = (0i32 - precision.to_i32()).to_u64()
+    if neg_shift >= 64u64 {
+        return 0u64
+    }
+    let divisor: u64 = 1u64 << neg_shift
+    (NANOS_PER_SEC + (divisor >> 1u64)) / divisor
+}
+
+/// Scales a non-negative `NtpDuration` by a frequency tolerance in PPM (`ppm / 1_000_000`)
+/// using exact 128-bit integer arithmetic (no intermediate overflow).
+pub fn NtpDuration.scale_ppm(d: NtpDuration, ppm: u32) -> NtpDuration {
+    if d.raw <= 0i64 || ppm == 0u32 {
+        return NtpDuration.zero()
+    }
+    let prod: Int128 = Int128.mul_u64_u64(d.raw.to_u64(), ppm.to_u64())
+    let (q, _): (u64, u32) = prod.div_rem_u32_nonneg(1_000_000u32) catch {
+        NtpError.IntegerOverflow
+        | NtpError.Truncated { .. }
+        | NtpError.BufferTooSmall { .. }
+        | NtpError.UnsupportedVersion { .. }
+        | NtpError.InvalidLeapIndicator { .. }
+        | NtpError.InvalidMode { .. }
+        | NtpError.InvalidExtFieldLength { .. }
+        | NtpError.UnalignedExtFieldLength { .. }
+        | NtpError.TruncatedExtField { .. }
+        | NtpError.ExtensionNotAllowedInV3
+        | NtpError.InvalidMacLength { .. }
+        | NtpError.MalformedCookiePlaceholder
+        | NtpError.MalformedNtsAuthenticator { .. }
+        | NtpError.ExtFieldTooLarge { .. }
+        | NtpError.InvalidNanos { .. }
+        | NtpError.TimestampOverflow
+        | NtpError.InvalidWriterState => return NtpDuration { raw: std.i64.MAX },
+    }
+    if q > std.i64.MAX.to_u64() {
+        NtpDuration { raw: std.i64.MAX }
+    } else {
+        NtpDuration { raw: q.to_i64() }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. NtpTimestamp — 64-Bit Q32.32 NTP Timestamp Format (RFC 5905 §6)
+// ---------------------------------------------------------------------------
+
+/// 64-bit Q32.32 NTP Timestamp Format (`seconds: u32` since NTP era epoch
+/// `1900-01-01T00:00:00Z` + `fraction: u32` in `2^-32 s`, resolution ~232.83 ps).
+///
+/// Spans ~136.1 years per era; Era 0 ends and Era 1 begins on `2036-02-07T06:28:16Z`.
+@derive(Copy, Eq, Show)
+pub struct NtpTimestamp {
+    pub seconds: u32
+    pub fraction: u32
+}
+
+/// Zero timestamp (unsynchronized / unspecified).
+@inline(always)
+pub fn NtpTimestamp.zero() -> NtpTimestamp {
+    NtpTimestamp { seconds: 0u32, fraction: 0u32 }
+}
+
+/// Constructs an `NtpTimestamp` from 32-bit seconds and 32-bit fraction (`2^-32 s`).
+@inline(always)
+pub fn NtpTimestamp.new(seconds: u32, fraction: u32) -> NtpTimestamp {
+    NtpTimestamp { seconds, fraction }
+}
+
+/// Unpacks a raw 64-bit unsigned Q32.32 wire integer into `NtpTimestamp`.
+@inline(always)
+pub fn NtpTimestamp.from_raw(raw: u64) -> NtpTimestamp {
+    NtpTimestamp {
+        seconds: (raw >> 32u64).to_u32(),
+        fraction: (raw & 0xFFFF_FFFFu64).to_u32(),
+    }
+}
+
+/// Packs `NtpTimestamp` into its 64-bit unsigned Q32.32 wire representation.
+@inline(always)
+pub fn NtpTimestamp.to_raw(ts: NtpTimestamp) -> u64 {
+    (ts.seconds.to_u64() << 32u64) | ts.fraction.to_u64()
+}
+
+/// Returns `true` if both `seconds` and `fraction` are zero.
+@inline(always)
+pub fn NtpTimestamp.is_zero(ts: NtpTimestamp) -> bool {
+    ts.seconds == 0u32 && ts.fraction == 0u32
+}
+
+/// Reads an `NtpTimestamp` from 8 big-endian bytes at `buf[at..at+8]`.
+@inline(always)
+pub fn NtpTimestamp.from_be_bytes(buf: [u8], at: u64) -> NtpTimestamp fails { NtpError } {
+    if at > buf.len() || buf.len() - at < 8u64 {
+        fail .Truncated { needed: 8u64, available: if at >= buf.len() { 0u64 } else { buf.len() - at } }
+    }
+    NtpTimestamp.from_raw(read_u64_be(buf, at))
+}
+
+/// Writes `NtpTimestamp` as 8 big-endian bytes at `dst[at..at+8]`.
+@inline(always)
+pub fn NtpTimestamp.write_be_bytes(ts: NtpTimestamp, mut dst: [u8], at: u64) fails { NtpError } {
+    if at > dst.len() || dst.len() - at < 8u64 {
+        fail .BufferTooSmall { needed: 8u64, available: if at >= dst.len() { 0u64 } else { dst.len() - at } }
+    }
+    store_u64_be(mut dst, at, ts.to_raw())
+}
+
+/// Wrapping subtraction `self - earlier` returning a signed Q32.32 `NtpDuration`.
+///
+/// Per RFC 5905 era arithmetic, two's-complement 64-bit wrapping subtraction is
+/// exact across the 2036 NTP era rollover for any span within ±68 years.
+@inline(always)
+@overflow(wrap)
+pub fn NtpTimestamp.diff(ts: NtpTimestamp, earlier: NtpTimestamp) -> NtpDuration {
+    NtpDuration { raw: (ts.to_raw() - earlier.to_raw()).to_i64() }
+}
+
+/// Wrapping addition `ts + delta`, rolling cleanly across NTP era boundaries.
+@inline(always)
+@overflow(wrap)
+pub fn NtpTimestamp.wrapping_add(ts: NtpTimestamp, delta: NtpDuration) -> NtpTimestamp {
+    NtpTimestamp.from_raw(ts.to_raw() + delta.raw.to_u64())
+}
+
+/// Wrapping subtraction `ts - delta`, rolling cleanly across NTP era boundaries.
+@inline(always)
+@overflow(wrap)
+pub fn NtpTimestamp.wrapping_sub(ts: NtpTimestamp, delta: NtpDuration) -> NtpTimestamp {
+    NtpTimestamp.from_raw(ts.to_raw() - delta.raw.to_u64())
+}
+
+/// Zeros out the fraction and the lowest `truncate_bits` of `seconds` (matching
+/// `ntpd-rs` server reference timestamp quantization for privacy/fingerprinting defense).
+@inline(always)
+pub fn NtpTimestamp.truncated_second_bits(ts: NtpTimestamp, truncate_bits: u8) -> NtpTimestamp {
+    if truncate_bits >= 32u8 {
+        return NtpTimestamp.zero()
+    }
+    let shift: u64 = truncate_bits.to_u64() + 32u64
+    let mask: u64 = ((1u64 << shift) - 1u64) ^ std.u64.MAX
+    NtpTimestamp.from_raw(ts.to_raw() & mask)
+}
+
+/// Returns the sub-second nanoseconds component `[0, 999_999_999]` (floor).
+@inline(always)
+pub fn NtpTimestamp.subsec_nanos(ts: NtpTimestamp) -> u32 {
+    ((ts.fraction.to_u64() * NANOS_PER_SEC) >> 32u64).to_u32()
+}
+
+/// Converts `NtpTimestamp` in a given NTP `era` (`0` = 1900..2036, `1` = 2036..2172)
+/// to signed Unix seconds since `1970-01-01T00:00:00Z`.
+@inline(always)
+@overflow(wrap)
+pub fn NtpTimestamp.to_unix_seconds(ts: NtpTimestamp, era: i32) -> i64 {
+    let ntp_total: i64 = ((era.to_i64().to_u64() << 32u64) | ts.seconds.to_u64()).to_i64()
+    ntp_total - NTP_UNIX_EPOCH_OFFSET.to_i64()
+}
+
+/// Converts `NtpTimestamp` in `era` to exact signed 128-bit Unix nanoseconds
+/// (`i128` cannot overflow for any `era: i32`).
+pub fn NtpTimestamp.to_unix_nanos_i128(ts: NtpTimestamp, era: i32) -> Int128 {
+    let unix_secs: i64 = ts.to_unix_seconds(era)
+    let sec_ns: Int128 = Int128.mul_i64_u64(unix_secs, NANOS_PER_SEC)
+    sec_ns.add(Int128.from_u64(ts.subsec_nanos().to_u64()))
+}
+
+/// Converts `NtpTimestamp` in `era` to checked signed 64-bit Unix nanoseconds.
+/// Exact for dates between ~1677 and ~2262 (covers all of Era 0 and Era 1).
+pub fn NtpTimestamp.to_unix_nanos(ts: NtpTimestamp, era: i32) -> i64 fails { NtpError } {
+    ts.to_unix_nanos_i128(era).to_i64_checked()?
+}
+
+/// Constructs `(NtpTimestamp, era)` from signed Unix seconds and sub-second nanoseconds (`< 10^9`).
+///
+/// Uses ceiling Q0.32 quantization `((nanos << 32) + 999_999_999) / 1_000_000_000`
+/// so `to_unix_nanos(era)` round-trips with **0 ns error** for every `nanos in 0..10^9`
+/// while preserving exact dyadic fractions (`0.25s = 0x4000_0000`, `0.5s = 0x8000_0000`).
+@overflow(wrap)
+pub fn NtpTimestamp.from_unix_seconds_nanos(
+    unix_secs: i64,
+    nanos: u32,
+) -> (NtpTimestamp, i32) fails { NtpError } {
+    if nanos >= 1_000_000_000u32 {
+        fail .InvalidNanos { nanos }
+    }
+    let ntp_total_128: Int128 = Int128.from_i64(unix_secs).add(Int128.from_u64(NTP_UNIX_EPOCH_OFFSET))
+    let ntp_total: i64 = ntp_total_128.to_i64_checked()?
+    let era_i64: i64 = ntp_total >> 32i64
+    if era_i64 < std.i32.MIN.to_i64() || era_i64 > std.i32.MAX.to_i64() {
+        fail .TimestampOverflow
+    }
+    let secs: u32 = (ntp_total.to_u64() & 0xFFFF_FFFFu64).to_u32()
+    let frac: u32 = (((nanos.to_u64() << 32u64) + 999_999_999u64) / NANOS_PER_SEC).to_u32()
+    (NtpTimestamp { seconds: secs, fraction: frac }, era_i64.to_i32())
+}
+
+/// Constructs `(NtpTimestamp, era)` from signed 64-bit Unix nanoseconds (supports
+/// pre-1970 negative timestamps back to 1677 as well as Era 0 and Era 1 post-2036).
+pub fn NtpTimestamp.from_unix_nanos(unix_nanos: i64) -> (NtpTimestamp, i32) {
+    let q: i64 = unix_nanos / 1_000_000_000i64
+    let r: i64 = unix_nanos % 1_000_000_000i64
+    let secs: i64 = if r < 0i64 { q - 1i64 } else { q }
+    let nanos: u32 = if r < 0i64 { (r + 1_000_000_000i64).to_u32() } else { r.to_u32() }
+    let ntp_total: i64 = secs + NTP_UNIX_EPOCH_OFFSET.to_i64()
+    let era: i32 = (ntp_total >> 32i64).to_i32()
+    let sec_u32: u32 = (ntp_total.to_u64() & 0xFFFF_FFFFu64).to_u32()
+    let frac_u32: u32 = (((nanos.to_u64() << 32u64) + 999_999_999u64) / NANOS_PER_SEC).to_u32()
+    (NtpTimestamp { seconds: sec_u32, fraction: frac_u32 }, era)
+}
+
+/// Infers the NTP era (`i32`) of `ts` closest to `pivot_unix_secs` within ±68 years
+/// (`±2^31 s`), resolving Era 0 / Era 1 transitions cleanly across the 2036 rollover.
+@overflow(wrap)
+pub fn NtpTimestamp.infer_era(ts: NtpTimestamp, pivot_unix_secs: i64) -> i32 {
+    let pivot_ntp: i64 = pivot_unix_secs + NTP_UNIX_EPOCH_OFFSET.to_i64()
+    let base_era: i64 = pivot_ntp >> 32i64
+    let best_era: i64 = base_era
+    let best_dist: u64 = std.u64.MAX
+
+    let off: i64 = -1i64
+    while off <= 1i64 {
+        let cand_era: i64 = base_era + off
+        let cand_ntp: i64 = ((cand_era.to_u64() << 32u64) | ts.seconds.to_u64()).to_i64()
+        let diff: i64 = cand_ntp - pivot_ntp
+        let dist: u64 = if diff < 0i64 { 0u64 - diff.to_u64() } else { diff.to_u64() }
+        if dist < best_dist {
+            best_dist = dist
+            best_era = cand_era
+        }
+        off += 1i64
+    }
+    best_era.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// 5. RFC 5905 §8 / §11.1 Clock Offset, Round-Trip Delay & Root Sync Distance
+// ---------------------------------------------------------------------------
+
+/// Complete RFC 5905 §8 / §11.1 client-server exchange measurement computed in
+/// exact 128-bit fixed-point arithmetic (zero overflow, zero float drift).
+///
+/// Sign convention per RFC 5905: `offset` (`theta`) is the correction to ADD to
+/// the local clock to match the server (`theta > 0` means local clock is behind).
+@derive(Copy, Eq, Show)
+pub struct NtpClockSample {
+    /// Clock offset `theta = ((t2 - t1) + (t3 - t4)) / 2` in Q32.32 `NtpDuration`.
+    pub offset: NtpDuration
+    /// Round-trip delay `delta = (t4 - t1) - (t3 - t2)` in Q32.32 `NtpDuration` (saturated).
+    pub delay: NtpDuration
+    /// Exact untruncated 128-bit Q32.32 round-trip delay `(t4 - t1) - (t3 - t2)`.
+    pub delay_exact: Int128
+    /// Packet dispersion `epsilon = 2^rho_local + 2^rho_server + PHI * max(0, t4 - t1)`.
+    pub dispersion: NtpDuration
+    /// Root synchronization distance `lambda = max(MINDISP, (root_delay + max(0, delay)) / 2) + root_dispersion + dispersion`.
+    pub root_distance: NtpDuration
+}
+
+/// Computes the exact RFC 5905 §8 clock offset `theta = ((t2 - t1) + (t3 - t4)) / 2`
+/// in Q32.32 `NtpDuration` using 128-bit intermediate arithmetic (zero overflow and
+/// zero 1-ULP rounding loss even when `t2 - t1` and `t3 - t4` are near `±i64::MAX`).
+///
+/// - `t1`: client transmit (`origin_timestamp`)
+/// - `t2`: server receive (`receive_timestamp`)
+/// - `t3`: server transmit (`transmit_timestamp`)
+/// - `t4`: client receive (destination timestamp)
+pub fn compute_offset(
+    t1: NtpTimestamp,
+    t2: NtpTimestamp,
+    t3: NtpTimestamp,
+    t4: NtpTimestamp,
+) -> NtpDuration {
+    let d1: i64 = t2.diff(t1).raw
+    let d2: i64 = t3.diff(t4).raw
+    let sum: Int128 = Int128.from_i64(d1).add(Int128.from_i64(d2))
+    let half: Int128 = sum.div_by_2_trunc()
+    NtpDuration { raw: half.to_i64_saturating() }
+}
+
+/// Computes the exact untruncated 128-bit RFC 5905 §8 round-trip delay
+/// `delta = (t4 - t1) - (t3 - t2)` in Q32.32 fixed-point ticks.
+pub fn compute_delay_exact(
+    t1: NtpTimestamp,
+    t2: NtpTimestamp,
+    t3: NtpTimestamp,
+    t4: NtpTimestamp,
+) -> Int128 {
+    let total_elapsed: i64 = t4.diff(t1).raw
+    let server_residence: i64 = t3.diff(t2).raw
+    Int128.from_i64(total_elapsed).sub(Int128.from_i64(server_residence))
+}
+
+/// Computes the RFC 5905 §8 round-trip delay `delta = (t4 - t1) - (t3 - t2)` in Q32.32
+/// `NtpDuration` (exact via 128-bit subtraction, saturating on `±68 yr` extremes).
+pub fn compute_delay(
+    t1: NtpTimestamp,
+    t2: NtpTimestamp,
+    t3: NtpTimestamp,
+    t4: NtpTimestamp,
+) -> NtpDuration {
+    NtpDuration { raw: compute_delay_exact(t1, t2, t3, t4).to_i64_saturating() }
+}
+
+/// Computes the RFC 5905 §A.5.1.1 packet root distance `root_delay / 2 + root_dispersion`
+/// in exact Q32.32 `NtpDuration` (never overflows `i64`).
+pub fn compute_packet_root_distance(
+    root_delay: NtpShort,
+    root_dispersion: NtpShort,
+) -> NtpDuration {
+    let half_delay: NtpDuration = root_delay.to_duration().div_2()
+    half_delay.saturating_add(root_dispersion.to_duration())
+}
+
+/// Computes the full RFC 5905 §8 / §11.1 exchange sample: clock offset (`theta`),
+/// round-trip delay (`delta`), exchange dispersion (`epsilon`), and root
+/// synchronization distance (`lambda`) in exact integer fixed-point arithmetic.
+pub fn compute_clock_sample(
+    t1: NtpTimestamp,
+    t2: NtpTimestamp,
+    t3: NtpTimestamp,
+    t4: NtpTimestamp,
+    server_precision: i8,
+    local_precision: i8,
+    root_delay: NtpShort,
+    root_dispersion: NtpShort,
+) -> NtpClockSample {
+    let offset: NtpDuration = compute_offset(t1, t2, t3, t4)
+    let delay_exact: Int128 = compute_delay_exact(t1, t2, t3, t4)
+    let delay: NtpDuration = NtpDuration { raw: delay_exact.to_i64_saturating() }
+
+    // RFC 5905 §11.1: epsilon = 2^rho_local + 2^rho_server + PHI * max(0, t4 - t1)
+    let eps_local: NtpDuration = NtpDuration.from_log2(local_precision)
+    let eps_server: NtpDuration = NtpDuration.from_log2(server_precision)
+    let elapsed_raw: NtpDuration = t4.diff(t1)
+    let elapsed_pos: NtpDuration = if elapsed_raw.raw > 0i64 { elapsed_raw } else { NtpDuration.zero() }
+    let phi_term: NtpDuration = elapsed_pos.scale_ppm(NTP_PHI_PPM)
+    let dispersion: NtpDuration = eps_local.saturating_add(eps_server).saturating_add(phi_term)
+
+    // RFC 5905 §11.1: lambda = max(MINDISP, (root_delay + max(0, delay)) / 2) + root_dispersion + dispersion
+    let delay_pos: Int128 = if delay_exact.is_neg() { Int128.zero() } else { delay_exact }
+    let total_delay_128: Int128 = Int128.from_i64(root_delay.to_duration().raw).add(delay_pos)
+    let half_total_delay: NtpDuration = NtpDuration {
+        raw: total_delay_128.div_by_2_trunc().to_i64_saturating(),
+    }
+    let delay_term: NtpDuration = if half_total_delay.raw < NTP_MINDISP_RAW {
+        NtpDuration { raw: NTP_MINDISP_RAW }
+    } else {
+        half_total_delay
+    }
+    let root_distance: NtpDuration = delay_term
+        .saturating_add(root_dispersion.to_duration())
+        .saturating_add(dispersion)
+
+    NtpClockSample {
+        offset,
+        delay,
+        delay_exact,
+        dispersion,
+        root_distance,
+    }
+}

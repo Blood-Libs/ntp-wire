@@ -1,0 +1,674 @@
+/// Canonical RFC 5905 / RFC 7822 / RFC 8915 NTP Wire Writers:
+/// - `SliceNtpWriter`: `@derive(Copy)` zero-allocation writer directly into
+///   caller-owned `mut [u8]`, with automatic 4-byte alignment padding and
+///   RFC 7822 §7.5.1.4 final-extension-field padding (`>= 28` octets when no
+///   legacy MAC follows).
+/// - `NtpWriter`: growable owned writer backed by `std.bytes.Bytes` with
+///   identical wire semantics and automatic RFC 7822 §7.5.1.4 backpatching.
+///
+/// All serialized packets are strictly wire-compatible with RFC 5905 / RFC 7822 /
+/// RFC 8915, `ntpd-rs` (`ntp-proto`), and `rusty_time-core`.
+namespace ntp_wire
+
+// ---------------------------------------------------------------------------
+// Shared Sizing & Validation Helpers
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn slice_reserve(dst_len: u64, pos: u64, need: u64) -> u64 fails { NtpError } {
+    let end: u64 = checked_add_u64(pos, need)?
+    if end > dst_len {
+        fail .BufferTooSmall { needed: end, available: dst_len }
+    }
+    end
+}
+
+/// Computes the padded 4-byte-aligned wire length of an extension field with
+/// `body_len` payload bytes and minimum wire length `min_wire_len` (e.g. `16` or `4`).
+@inline(always)
+pub fn ext_field_wire_len(body_len: u64, min_wire_len: u16) -> u16 fails { NtpError } {
+    let raw_len: u64 = checked_add_u64(EXT_HEADER_LEN, body_len)?
+    let min_u64: u64 = min_wire_len.to_u64()
+    let floored: u64 = if raw_len < min_u64 { min_u64 } else { raw_len }
+    let aligned: u64 = align4_u64(floored)?
+    if aligned > 65532u64 {
+        fail .ExtFieldTooLarge { length: aligned }
+    }
+    aligned.to_u16()
+}
+
+/// Validates legacy MAC digest length (`0` crypto-NAK, `8` DES, `16` MD5/AES-CMAC, `20` SHA-1).
+@inline(always)
+priv fn validate_mac_digest_len(digest_len: u64) fails { NtpError } {
+    if digest_len != 0u64 && digest_len != 8u64 && digest_len != 16u64 && digest_len != 20u64 {
+        fail .InvalidMacLength { length: 4u64 + digest_len }
+    }
+}
+
+/// One-shot zero-allocation writer for a standard 48-byte NTPv3 / NTPv4 packet.
+@inline(always)
+pub fn write_packet_48(mut dst: [u8], header: NtpHeader) -> u64 fails { NtpError } {
+    header.write_slice(mut dst, 0u64)?
+    NTP_HEADER_LEN
+}
+
+/// Writes an inner RFC 8915 §5.5 decrypted NTS extension field (minimum 4 bytes,
+/// 4-byte aligned) directly into `dst[at..]`, returning total bytes written.
+pub fn write_decrypted_ext_field(
+    mut dst: [u8],
+    at: u64,
+    field_type: u16,
+    value: [u8],
+) -> u64 fails { NtpError } {
+    let wire_len: u16 = ext_field_wire_len(value.len(), EXT_MIN_LEN_ENCRYPTED)?
+    let wire_u64: u64 = wire_len.to_u64()
+    let _ = slice_reserve(dst.len(), at, wire_u64)?
+    store_u16_be(mut dst, at, field_type)
+    store_u16_be(mut dst, at + 2u64, wire_len)
+    slice_copy(mut dst, at + EXT_HEADER_LEN, value)
+    let pad: u64 = wire_u64 - EXT_HEADER_LEN - value.len()
+    if pad > 0u64 {
+        slice_zero(mut dst, at + EXT_HEADER_LEN + value.len(), pad)
+    }
+    wire_u64
+}
+
+// ---------------------------------------------------------------------------
+// 1. SliceNtpWriter — Zero-Allocation @derive(Copy) Wire Writer over mut [u8]
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` NTPv3 / NTPv4 / RFC 7822 / RFC 8915 wire
+/// writer targeting a caller-owned `mut [u8]`.
+///
+/// Enforces RFC 7822 §7.5 automatically:
+/// - Extension fields are rejected in NTPv3 packets (`ExtensionNotAllowedInV3`)
+///   and after a legacy MAC has been appended (`InvalidWriterState`).
+/// - Every wire extension field is zero-padded to a 4-byte boundary and at least
+///   16 octets (`EXT_MIN_LEN_WITH_MAC`).
+/// - On `finish_packet`, if one or more extension fields were written without a
+///   trailing legacy MAC and the final extension field is `< 28` octets, it is
+///   automatically zero-extended to `28` octets and its 16-bit length header is
+///   backpatched per RFC 7822 §7.5.1.4.
+@derive(Copy)
+pub struct SliceNtpWriter {
+    priv pos: u64
+    priv in_packet: bool
+    priv pkt_start: u64
+    priv pkt_is_v4: bool
+    priv has_ext: bool
+    priv last_ext_start: u64
+    priv last_ext_len: u16
+    priv has_mac: bool
+}
+
+/// Creates a fresh `SliceNtpWriter` positioned at offset `0`.
+@inline(always)
+pub fn SliceNtpWriter.new() -> SliceNtpWriter {
+    SliceNtpWriter {
+        pos: 0u64,
+        in_packet: false,
+        pkt_start: 0u64,
+        pkt_is_v4: true,
+        has_ext: false,
+        last_ext_start: 0u64,
+        last_ext_len: 0u16,
+        has_mac: false,
+    }
+}
+
+/// Returns the total number of bytes written so far.
+@inline(always)
+pub fn SliceNtpWriter.position(w: SliceNtpWriter) -> u64 {
+    w.pos
+}
+
+/// Resets the writer to offset `0` (clearing any open packet state).
+@inline(always)
+pub fn SliceNtpWriter.reset(mut w: SliceNtpWriter) {
+    w.pos = 0u64
+    w.in_packet = false
+    w.pkt_start = 0u64
+    w.pkt_is_v4 = true
+    w.has_ext = false
+    w.last_ext_start = 0u64
+    w.last_ext_len = 0u16
+    w.has_mac = false
+}
+
+/// Begins a new NTPv3 or NTPv4 packet by writing its 48-byte fixed header.
+pub fn SliceNtpWriter.begin_packet(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+    header: NtpHeader,
+) fails { NtpError } {
+    if w.in_packet {
+        fail .InvalidWriterState
+    }
+    let start: u64 = w.pos
+    let end: u64 = slice_reserve(dst.len(), start, NTP_HEADER_LEN)?
+    header.write_slice(mut dst, start)?
+    w.pos = end
+    w.in_packet = true
+    w.pkt_start = start
+    w.pkt_is_v4 = header.version == .V4
+    w.has_ext = false
+    w.last_ext_start = 0u64
+    w.last_ext_len = 0u16
+    w.has_mac = false
+}
+
+/// Appends an arbitrary RFC 7822 extension field with automatic 4-byte zero padding
+/// and minimum 16-octet length (extended to 28 octets on `finish_packet` if last
+/// and un-MAC'd).
+pub fn SliceNtpWriter.push_ext_field(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+    field_type: u16,
+    value: [u8],
+) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    if !w.pkt_is_v4 {
+        fail .ExtensionNotAllowedInV3
+    }
+    let wire_len: u16 = ext_field_wire_len(value.len(), EXT_MIN_LEN_WITH_MAC)?
+    let wire_u64: u64 = wire_len.to_u64()
+    let start: u64 = w.pos
+    let end: u64 = slice_reserve(dst.len(), start, wire_u64)?
+    store_u16_be(mut dst, start, field_type)
+    store_u16_be(mut dst, start + 2u64, wire_len)
+    slice_copy(mut dst, start + EXT_HEADER_LEN, value)
+    let pad: u64 = wire_u64 - EXT_HEADER_LEN - value.len()
+    if pad > 0u64 {
+        slice_zero(mut dst, start + EXT_HEADER_LEN + value.len(), pad)
+    }
+    w.pos = end
+    w.has_ext = true
+    w.last_ext_start = start
+    w.last_ext_len = wire_len
+}
+
+/// Appends an RFC 8915 §5.3 `UNIQUE_IDENTIFIER (0x0104)` extension field.
+@inline(always)
+pub fn SliceNtpWriter.push_unique_identifier(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+    id: [u8],
+) fails { NtpError } {
+    w.push_ext_field(mut dst, EXT_UNIQUE_IDENTIFIER, id)?
+}
+
+/// Appends an RFC 8915 §5.4 `NTS_COOKIE (0x0204)` extension field.
+@inline(always)
+pub fn SliceNtpWriter.push_nts_cookie(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+    cookie: [u8],
+) fails { NtpError } {
+    w.push_ext_field(mut dst, EXT_NTS_COOKIE, cookie)?
+}
+
+/// Appends an RFC 8915 §5.5 `NTS_COOKIE_PLACEHOLDER (0x0304)` extension field
+/// filled with `cookie_len` zero octets (padded to 4-byte alignment and `>= 16B`).
+pub fn SliceNtpWriter.push_nts_cookie_placeholder(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+    cookie_len: u16,
+) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    if !w.pkt_is_v4 {
+        fail .ExtensionNotAllowedInV3
+    }
+    let wire_len: u16 = ext_field_wire_len(cookie_len.to_u64(), EXT_MIN_LEN_WITH_MAC)?
+    let wire_u64: u64 = wire_len.to_u64()
+    let start: u64 = w.pos
+    let end: u64 = slice_reserve(dst.len(), start, wire_u64)?
+    store_u16_be(mut dst, start, EXT_NTS_COOKIE_PLACEHOLDER)
+    store_u16_be(mut dst, start + 2u64, wire_len)
+    slice_zero(mut dst, start + EXT_HEADER_LEN, wire_u64 - EXT_HEADER_LEN)
+    w.pos = end
+    w.has_ext = true
+    w.last_ext_start = start
+    w.last_ext_len = wire_len
+}
+
+/// Appends an RFC 8915 §5.6 `NTS_AUTHENTICATOR (0x0404)` extension field with
+/// automatic 4-byte zero padding after both `nonce` and `ciphertext`.
+pub fn SliceNtpWriter.push_nts_authenticator(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+    nonce: [u8],
+    ciphertext: [u8],
+) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    if !w.pkt_is_v4 {
+        fail .ExtensionNotAllowedInV3
+    }
+    if nonce.len() > std.u16.MAX.to_u64() || ciphertext.len() > std.u16.MAX.to_u64() {
+        fail .ExtFieldTooLarge { length: checked_add_u64(nonce.len(), ciphertext.len())? }
+    }
+    let nonce_len_u16: u16 = nonce.len().to_u16()
+    let ct_len_u16: u16 = ciphertext.len().to_u16()
+    let padded_nonce: u64 = align4_u16_to_u64(nonce_len_u16)
+    let padded_ct: u64 = align4_u16_to_u64(ct_len_u16)
+    let body_len: u64 = checked_add_u64(4u64, checked_add_u64(padded_nonce, padded_ct)?)?
+    let wire_len: u16 = ext_field_wire_len(body_len, EXT_MIN_LEN_WITH_MAC)?
+    let wire_u64: u64 = wire_len.to_u64()
+    let start: u64 = w.pos
+    let end: u64 = slice_reserve(dst.len(), start, wire_u64)?
+
+    store_u16_be(mut dst, start, EXT_NTS_AUTHENTICATOR)
+    store_u16_be(mut dst, start + 2u64, wire_len)
+    store_u16_be(mut dst, start + 4u64, nonce_len_u16)
+    store_u16_be(mut dst, start + 6u64, ct_len_u16)
+
+    let nonce_at: u64 = start + 8u64
+    slice_copy(mut dst, nonce_at, nonce)
+    let nonce_pad: u64 = padded_nonce - nonce.len()
+    if nonce_pad > 0u64 {
+        slice_zero(mut dst, nonce_at + nonce.len(), nonce_pad)
+    }
+
+    let ct_at: u64 = nonce_at + padded_nonce
+    slice_copy(mut dst, ct_at, ciphertext)
+    let trailing_pad: u64 = (start + wire_u64) - (ct_at + ciphertext.len())
+    if trailing_pad > 0u64 {
+        slice_zero(mut dst, ct_at + ciphertext.len(), trailing_pad)
+    }
+
+    w.pos = end
+    w.has_ext = true
+    w.last_ext_start = start
+    w.last_ext_len = wire_len
+}
+
+/// Appends an RFC 7822 `NO_OPERATION (0x0200)` extension field.
+@inline(always)
+pub fn SliceNtpWriter.push_no_operation(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+    payload: [u8],
+) fails { NtpError } {
+    w.push_ext_field(mut dst, EXT_NO_OPERATION, payload)?
+}
+
+/// Appends a zero-filled `PADDING (0xF501)` extension field of at least `total_wire_len` octets
+/// (rounded up to a 4-byte boundary and `>= 16B` on NTPv4 wire).
+pub fn SliceNtpWriter.push_padding_field(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+    total_wire_len: u16,
+) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    if !w.pkt_is_v4 {
+        fail .ExtensionNotAllowedInV3
+    }
+    if total_wire_len < 4u16 {
+        fail .InvalidExtFieldLength {
+            field_type: EXT_PADDING,
+            length: total_wire_len,
+            min_required: 4u16,
+        }
+    }
+    let body_len: u64 = (total_wire_len - 4u16).to_u64()
+    let wire_len: u16 = ext_field_wire_len(body_len, EXT_MIN_LEN_WITH_MAC)?
+    let wire_u64: u64 = wire_len.to_u64()
+    let start: u64 = w.pos
+    let end: u64 = slice_reserve(dst.len(), start, wire_u64)?
+    store_u16_be(mut dst, start, EXT_PADDING)
+    store_u16_be(mut dst, start + 2u64, wire_len)
+    slice_zero(mut dst, start + EXT_HEADER_LEN, wire_u64 - EXT_HEADER_LEN)
+    w.pos = end
+    w.has_ext = true
+    w.last_ext_start = start
+    w.last_ext_len = wire_len
+}
+
+/// Appends a trailing legacy symmetric-key MAC (`key_id: u32` + `digest` of 0, 8, 16, or 20 bytes).
+///
+/// Per RFC 7822 §7.5, if a 4-byte crypto-NAK (`digest.len() == 0`) follows an extension field
+/// shorter than 24 octets, the preceding extension field is automatically zero-extended to
+/// 24 octets (`24 + 4 = 28 > MAC_MAX_LEN`) so the receiver cannot confuse it with a 20B/24B MAC.
+pub fn SliceNtpWriter.push_legacy_mac(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+    key_id: u32,
+    digest: [u8],
+) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    validate_mac_digest_len(digest.len())?
+    let extra_ef_pad: u64 = if digest.len() == 0u64 && w.has_ext && w.last_ext_len < EXT_MIN_LEN_LAST_WITH_NAK {
+        (EXT_MIN_LEN_LAST_WITH_NAK - w.last_ext_len).to_u64()
+    } else {
+        0u64
+    }
+    let total_mac: u64 = 4u64 + digest.len()
+    let total_need: u64 = checked_add_u64(extra_ef_pad, total_mac)?
+    let end: u64 = slice_reserve(dst.len(), w.pos, total_need)?
+    if extra_ef_pad > 0u64 {
+        slice_zero(mut dst, w.pos, extra_ef_pad)
+        store_u16_be(mut dst, w.last_ext_start + 2u64, EXT_MIN_LEN_LAST_WITH_NAK)
+        w.pos += extra_ef_pad
+        w.last_ext_len = EXT_MIN_LEN_LAST_WITH_NAK
+    }
+    let start: u64 = w.pos
+    store_u32_be(mut dst, start, key_id)
+    if digest.len() > 0u64 {
+        slice_copy(mut dst, start + 4u64, digest)
+    }
+    w.pos = end
+    w.has_mac = true
+}
+
+/// Finalizes the open packet, automatically padding the last extension field to
+/// 28 octets per RFC 7822 §7.5.1.4 if no legacy MAC was appended, and returns
+/// the total byte length of the finished packet.
+pub fn SliceNtpWriter.finish_packet(
+    mut w: SliceNtpWriter,
+    mut dst: [u8],
+) -> u64 fails { NtpError } {
+    if !w.in_packet {
+        fail .InvalidWriterState
+    }
+    if w.has_ext && !w.has_mac && w.last_ext_len < EXT_MIN_LEN_LAST_NO_MAC {
+        let extra: u64 = (EXT_MIN_LEN_LAST_NO_MAC - w.last_ext_len).to_u64()
+        let end: u64 = slice_reserve(dst.len(), w.pos, extra)?
+        slice_zero(mut dst, w.pos, extra)
+        store_u16_be(mut dst, w.last_ext_start + 2u64, EXT_MIN_LEN_LAST_NO_MAC)
+        w.pos = end
+        w.last_ext_len = EXT_MIN_LEN_LAST_NO_MAC
+    }
+    let pkt_len: u64 = w.pos - w.pkt_start
+    w.in_packet = false
+    w.has_ext = false
+    w.has_mac = false
+    pkt_len
+}
+
+// ---------------------------------------------------------------------------
+// 2. NtpWriter — Growable Owned Wire Writer over std.bytes.Bytes
+// ---------------------------------------------------------------------------
+
+/// Growable owned NTPv3 / NTPv4 / RFC 7822 / RFC 8915 wire writer backed by
+/// `std.bytes.Bytes`, sharing exact wire parity with `SliceNtpWriter`.
+pub struct NtpWriter {
+    priv buf: std.bytes.Bytes
+    priv in_packet: bool
+    priv pkt_start: u64
+    priv pkt_is_v4: bool
+    priv has_ext: bool
+    priv last_ext_start: u64
+    priv last_ext_len: u16
+    priv has_mac: bool
+}
+
+/// Creates an empty growable `NtpWriter`.
+pub fn NtpWriter.new() -> NtpWriter {
+    NtpWriter {
+        buf: std.bytes.Bytes.new(),
+        in_packet: false,
+        pkt_start: 0u64,
+        pkt_is_v4: true,
+        has_ext: false,
+        last_ext_start: 0u64,
+        last_ext_len: 0u16,
+        has_mac: false,
+    }
+}
+
+/// Creates an empty `NtpWriter` with pre-reserved capacity.
+pub fn NtpWriter.with_capacity(cap: u64) -> NtpWriter {
+    NtpWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        in_packet: false,
+        pkt_start: 0u64,
+        pkt_is_v4: true,
+        has_ext: false,
+        last_ext_start: 0u64,
+        last_ext_len: 0u16,
+        has_mac: false,
+    }
+}
+
+/// Current encoded length in bytes.
+@inline(always)
+pub fn NtpWriter.len(w: NtpWriter) -> u64 {
+    w.buf.len()
+}
+
+/// Borrows the encoded bytes as `[u8]`.
+@inline(always)
+pub fn NtpWriter.view_of(w: NtpWriter) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consumes the writer and returns the owned `Vec<u8>`.
+pub fn NtpWriter.into_vec(move w: NtpWriter) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+/// Clears the buffer and resets packet state (retaining capacity).
+pub fn NtpWriter.clear(mut w: NtpWriter) {
+    w.buf.clear()
+    w.in_packet = false
+    w.pkt_start = 0u64
+    w.pkt_is_v4 = true
+    w.has_ext = false
+    w.last_ext_start = 0u64
+    w.last_ext_len = 0u16
+    w.has_mac = false
+}
+
+priv fn push_zeros_bytes(mut buf: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        buf.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Begins a new NTPv3 or NTPv4 packet by appending its 48-byte fixed header.
+pub fn NtpWriter.begin_packet(mut w: NtpWriter, header: NtpHeader) fails { NtpError } {
+    if w.in_packet {
+        fail .InvalidWriterState
+    }
+    let start: u64 = w.buf.len()
+    let hdr_bytes: [u8; 48] = [0u8; 48]
+    header.write_slice(mut hdr_bytes, 0u64)?
+    w.buf.push_bytes(hdr_bytes)
+    w.in_packet = true
+    w.pkt_start = start
+    w.pkt_is_v4 = header.version == .V4
+    w.has_ext = false
+    w.last_ext_start = 0u64
+    w.last_ext_len = 0u16
+    w.has_mac = false
+}
+
+/// Appends an arbitrary RFC 7822 extension field with 4-byte zero padding.
+pub fn NtpWriter.push_ext_field(
+    mut w: NtpWriter,
+    field_type: u16,
+    value: [u8],
+) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    if !w.pkt_is_v4 {
+        fail .ExtensionNotAllowedInV3
+    }
+    let wire_len: u16 = ext_field_wire_len(value.len(), EXT_MIN_LEN_WITH_MAC)?
+    let wire_u64: u64 = wire_len.to_u64()
+    let start: u64 = w.buf.len()
+    w.buf.push_u16_be(field_type)
+    w.buf.push_u16_be(wire_len)
+    w.buf.push_bytes(value)
+    let pad: u64 = wire_u64 - EXT_HEADER_LEN - value.len()
+    push_zeros_bytes(mut w.buf, pad)
+    w.has_ext = true
+    w.last_ext_start = start
+    w.last_ext_len = wire_len
+}
+
+/// Appends an RFC 8915 §5.3 `UNIQUE_IDENTIFIER (0x0104)` extension field.
+@inline(always)
+pub fn NtpWriter.push_unique_identifier(mut w: NtpWriter, id: [u8]) fails { NtpError } {
+    w.push_ext_field(EXT_UNIQUE_IDENTIFIER, id)?
+}
+
+/// Appends an RFC 8915 §5.4 `NTS_COOKIE (0x0204)` extension field.
+@inline(always)
+pub fn NtpWriter.push_nts_cookie(mut w: NtpWriter, cookie: [u8]) fails { NtpError } {
+    w.push_ext_field(EXT_NTS_COOKIE, cookie)?
+}
+
+/// Appends an RFC 8915 §5.5 `NTS_COOKIE_PLACEHOLDER (0x0304)` extension field.
+pub fn NtpWriter.push_nts_cookie_placeholder(mut w: NtpWriter, cookie_len: u16) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    if !w.pkt_is_v4 {
+        fail .ExtensionNotAllowedInV3
+    }
+    let wire_len: u16 = ext_field_wire_len(cookie_len.to_u64(), EXT_MIN_LEN_WITH_MAC)?
+    let wire_u64: u64 = wire_len.to_u64()
+    let start: u64 = w.buf.len()
+    w.buf.push_u16_be(EXT_NTS_COOKIE_PLACEHOLDER)
+    w.buf.push_u16_be(wire_len)
+    push_zeros_bytes(mut w.buf, wire_u64 - EXT_HEADER_LEN)
+    w.has_ext = true
+    w.last_ext_start = start
+    w.last_ext_len = wire_len
+}
+
+/// Appends an RFC 8915 §5.6 `NTS_AUTHENTICATOR (0x0404)` extension field.
+pub fn NtpWriter.push_nts_authenticator(
+    mut w: NtpWriter,
+    nonce: [u8],
+    ciphertext: [u8],
+) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    if !w.pkt_is_v4 {
+        fail .ExtensionNotAllowedInV3
+    }
+    if nonce.len() > std.u16.MAX.to_u64() || ciphertext.len() > std.u16.MAX.to_u64() {
+        fail .ExtFieldTooLarge { length: checked_add_u64(nonce.len(), ciphertext.len())? }
+    }
+    let nonce_len_u16: u16 = nonce.len().to_u16()
+    let ct_len_u16: u16 = ciphertext.len().to_u16()
+    let padded_nonce: u64 = align4_u16_to_u64(nonce_len_u16)
+    let padded_ct: u64 = align4_u16_to_u64(ct_len_u16)
+    let body_len: u64 = checked_add_u64(4u64, checked_add_u64(padded_nonce, padded_ct)?)?
+    let wire_len: u16 = ext_field_wire_len(body_len, EXT_MIN_LEN_WITH_MAC)?
+    let wire_u64: u64 = wire_len.to_u64()
+    let start: u64 = w.buf.len()
+
+    w.buf.push_u16_be(EXT_NTS_AUTHENTICATOR)
+    w.buf.push_u16_be(wire_len)
+    w.buf.push_u16_be(nonce_len_u16)
+    w.buf.push_u16_be(ct_len_u16)
+    w.buf.push_bytes(nonce)
+    push_zeros_bytes(mut w.buf, padded_nonce - nonce.len())
+    w.buf.push_bytes(ciphertext)
+    let written_so_far: u64 = 8u64 + padded_nonce + ciphertext.len()
+    push_zeros_bytes(mut w.buf, wire_u64 - written_so_far)
+
+    w.has_ext = true
+    w.last_ext_start = start
+    w.last_ext_len = wire_len
+}
+
+/// Appends an RFC 7822 `NO_OPERATION (0x0200)` extension field.
+@inline(always)
+pub fn NtpWriter.push_no_operation(mut w: NtpWriter, payload: [u8]) fails { NtpError } {
+    w.push_ext_field(EXT_NO_OPERATION, payload)?
+}
+
+/// Appends a zero-filled `PADDING (0xF501)` extension field.
+pub fn NtpWriter.push_padding_field(mut w: NtpWriter, total_wire_len: u16) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    if !w.pkt_is_v4 {
+        fail .ExtensionNotAllowedInV3
+    }
+    if total_wire_len < 4u16 {
+        fail .InvalidExtFieldLength {
+            field_type: EXT_PADDING,
+            length: total_wire_len,
+            min_required: 4u16,
+        }
+    }
+    let body_len: u64 = (total_wire_len - 4u16).to_u64()
+    let wire_len: u16 = ext_field_wire_len(body_len, EXT_MIN_LEN_WITH_MAC)?
+    let wire_u64: u64 = wire_len.to_u64()
+    let start: u64 = w.buf.len()
+    w.buf.push_u16_be(EXT_PADDING)
+    w.buf.push_u16_be(wire_len)
+    push_zeros_bytes(mut w.buf, wire_u64 - EXT_HEADER_LEN)
+    w.has_ext = true
+    w.last_ext_start = start
+    w.last_ext_len = wire_len
+}
+
+/// Appends a trailing legacy symmetric-key MAC (`key_id: u32` + `digest`).
+///
+/// Automatically pads a preceding `< 24`-byte extension field to 24 octets before
+/// a 4-byte crypto-NAK so `last_ef + 4 >= 28 > MAC_MAX_LEN` per RFC 7822 §7.5.
+pub fn NtpWriter.push_legacy_mac(
+    mut w: NtpWriter,
+    key_id: u32,
+    digest: [u8],
+) fails { NtpError } {
+    if !w.in_packet || w.has_mac {
+        fail .InvalidWriterState
+    }
+    validate_mac_digest_len(digest.len())?
+    if digest.len() == 0u64 && w.has_ext && w.last_ext_len < EXT_MIN_LEN_LAST_WITH_NAK {
+        let extra: u64 = (EXT_MIN_LEN_LAST_WITH_NAK - w.last_ext_len).to_u64()
+        push_zeros_bytes(mut w.buf, extra)
+        let patch_at: u64 = w.last_ext_start + 2u64
+        let s: [u8] = w.buf.slice_mut(patch_at, patch_at + 2u64)
+        s[0] = ((EXT_MIN_LEN_LAST_WITH_NAK >> 8u16) & 0xFFu16).to_u8()
+        s[1] = (EXT_MIN_LEN_LAST_WITH_NAK & 0xFFu16).to_u8()
+        w.last_ext_len = EXT_MIN_LEN_LAST_WITH_NAK
+    }
+    w.buf.push_u32_be(key_id)
+    if digest.len() > 0u64 {
+        w.buf.push_bytes(digest)
+    }
+    w.has_mac = true
+}
+
+/// Finalizes the open packet, enforcing RFC 7822 §7.5.1.4's 28-byte minimum on
+/// the final extension field when no MAC follows, and returns the packet byte length.
+pub fn NtpWriter.finish_packet(mut w: NtpWriter) -> u64 fails { NtpError } {
+    if !w.in_packet {
+        fail .InvalidWriterState
+    }
+    if w.has_ext && !w.has_mac && w.last_ext_len < EXT_MIN_LEN_LAST_NO_MAC {
+        let extra: u64 = (EXT_MIN_LEN_LAST_NO_MAC - w.last_ext_len).to_u64()
+        push_zeros_bytes(mut w.buf, extra)
+        let patch_at: u64 = w.last_ext_start + 2u64
+        let s: [u8] = w.buf.slice_mut(patch_at, patch_at + 2u64)
+        s[0] = ((EXT_MIN_LEN_LAST_NO_MAC >> 8u16) & 0xFFu16).to_u8()
+        s[1] = (EXT_MIN_LEN_LAST_NO_MAC & 0xFFu16).to_u8()
+        w.last_ext_len = EXT_MIN_LEN_LAST_NO_MAC
+    }
+    let pkt_len: u64 = w.buf.len() - w.pkt_start
+    w.in_packet = false
+    w.has_ext = false
+    w.has_mac = false
+    pkt_len
+}

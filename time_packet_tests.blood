@@ -1,0 +1,448 @@
+/// Unit tests for `time.blood` (Q32.32, Q16.16, era rollover, Unix nanos,
+/// log2 poll/precision, RFC 5905 offset/delay/root distance) and `packet.blood`
+/// (48-byte NTPv3/NTPv4 header, modes, strata, Reference IDs, Kiss-o'-Death).
+namespace ntp_wire
+
+test "time_timestamp_q32_roundtrip_and_era_rollover" {
+    // Basic pack/unpack & BE wire round-trip
+    let ts: NtpTimestamp = NtpTimestamp.new(0xE890_1234u32, 0x8000_0001u32)
+    assert ts.to_raw() == 0xE890_1234_8000_0001u64
+    assert NtpTimestamp.from_raw(ts.to_raw()) == ts
+    assert !ts.is_zero()
+    assert NtpTimestamp.zero().is_zero()
+
+    let buf: [u8; 8] = [0u8; 8]
+    ts.write_be_bytes(mut buf, 0u64)?
+    assert buf[0] == 0xE8u8 && buf[3] == 0x34u8 && buf[4] == 0x80u8 && buf[7] == 0x01u8
+    assert NtpTimestamp.from_be_bytes(buf, 0u64)? == ts
+
+    // ntpd-rs era rollover wrapping tests
+    let a: NtpTimestamp = NtpTimestamp.from_raw(1u64)
+    let b: NtpTimestamp = NtpTimestamp.from_raw(0xFFFF_FFFF_FFFF_FFFFu64)
+    assert a.diff(b) == NtpDuration.from_raw(2i64)
+    assert b.diff(a) == NtpDuration.from_raw(-2i64)
+
+    let pos2: NtpDuration = NtpDuration.from_raw(2i64)
+    let neg2: NtpDuration = NtpDuration.from_raw(-2i64)
+    assert b.wrapping_add(pos2) == a
+    assert b.wrapping_sub(neg2) == a
+    assert a.wrapping_sub(pos2) == b
+    assert a.wrapping_add(neg2) == b
+
+    // 1 second straddling the 2036-02-07 era rollover boundary
+    let before_wrap: NtpTimestamp = NtpTimestamp.new(0xFFFF_FFFFu32, 0x8000_0000u32)
+    let after_wrap: NtpTimestamp = NtpTimestamp.new(0x0000_0000u32, 0x8000_0000u32)
+    let span: NtpDuration = after_wrap.diff(before_wrap)
+    assert span.to_raw() == 0x0000_0001_0000_0000i64
+    assert span.to_nanos() == 1_000_000_000i64
+
+    // Server reference timestamp truncation (ntpd-rs vector)
+    let max_ts: NtpTimestamp = NtpTimestamp.from_raw(std.u64.MAX)
+    assert max_ts.truncated_second_bits(8u8) == NtpTimestamp.from_raw(0xFFFF_FF00_0000_0000u64)
+    assert max_ts.truncated_second_bits(32u8) == NtpTimestamp.zero()
+}
+
+test "time_unix_nanos_exact_roundtrip_multi_era" {
+    // 1900-01-01T00:00:00Z (NTP Era 0 epoch)
+    let t_1900: NtpTimestamp = NtpTimestamp.zero()
+    assert t_1900.to_unix_seconds(0i32) == -2_208_988_800i64
+    assert t_1900.to_unix_nanos(0i32)? == -2_208_988_800_000_000_000i64
+
+    // 1970-01-01T00:00:00Z (Unix epoch)
+    let (ts_unix0, era_unix0): (NtpTimestamp, i32) = NtpTimestamp.from_unix_nanos(0i64)
+    assert era_unix0 == 0i32
+    assert ts_unix0.seconds == 2_208_988_800u32
+    assert ts_unix0.fraction == 0u32
+    assert ts_unix0.to_unix_nanos(era_unix0)? == 0i64
+
+    // 1969-12-31T23:59:59.999999999Z (-1 ns)
+    let (ts_neg1, era_neg1): (NtpTimestamp, i32) = NtpTimestamp.from_unix_nanos(-1i64)
+    assert era_neg1 == 0i32
+    assert ts_neg1.seconds == 2_208_988_799u32
+    assert ts_neg1.subsec_nanos() == 999_999_999u32
+    assert ts_neg1.to_unix_nanos(era_neg1)? == -1i64
+
+    // Exact dyadic fractions in 2026
+    let (ts_half, era_2026): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_000i64, 500_000_000u32)?
+    assert era_2026 == 0i32
+    assert ts_half.fraction == 0x8000_0000u32
+    assert ts_half.subsec_nanos() == 500_000_000u32
+    assert ts_half.to_unix_nanos(era_2026)? == 1_798_704_000_500_000_000i64
+
+    let (ts_q1, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_000i64, 250_000_000u32)?
+    assert ts_q1.fraction == 0x4000_0000u32
+    let (ts_q3, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_000i64, 750_000_000u32)?
+    assert ts_q3.fraction == 0xC000_0000u32
+
+    // Edge subsec values: 1 ns and 999_999_999 ns round-trip with 0 ns error
+    let (ts_1ns, era_1ns): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_000i64, 1u32)?
+    assert ts_1ns.to_unix_nanos(era_1ns)? == 1_798_704_000_000_000_001i64
+    let (ts_maxns, era_maxns): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_000i64, 999_999_999u32)?
+    assert ts_maxns.to_unix_nanos(era_maxns)? == 1_798_704_000_999_999_999i64
+
+    // 2036-02-07T06:28:15Z (last second of Era 0) -> 2036-02-07T06:28:16Z (first second of Era 1)
+    let (ts_e0_end, e0): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(2_085_978_495i64, 0u32)?
+    assert e0 == 0i32 && ts_e0_end.seconds == 0xFFFF_FFFFu32
+    let (ts_e1_start, e1): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(2_085_978_496i64, 0u32)?
+    assert e1 == 1i32 && ts_e1_start.seconds == 0u32
+    assert ts_e1_start.to_unix_nanos(1i32)? == 2_085_978_496_000_000_000i64
+
+    // Era inference across rollover (2036 pivot sees Era 0 max as era 0 and Era 1 min as era 1)
+    assert ts_e0_end.infer_era(2_085_978_496i64) == 0i32
+    assert ts_e1_start.infer_era(2_085_978_495i64) == 1i32
+    assert ts_half.infer_era(1_798_704_000i64) == 0i32
+
+    // Post-2038 Era 1 timestamp
+    let (ts_2100, era_2100): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(4_102_444_800i64, 123_456_789u32)?
+    assert era_2100 == 1i32
+    assert ts_2100.to_unix_nanos(era_2100)? == 4_102_444_800_123_456_789i64
+
+    // Reject invalid nanos >= 10^9 and out-of-i64-nanos era
+    let bad_ns: Result<(NtpTimestamp, i32), NtpError> = try NtpTimestamp.from_unix_seconds_nanos(0i64, 1_000_000_000u32)
+    assert bad_ns == .Err(.InvalidNanos { nanos: 1_000_000_000u32 })
+
+    let ovf_era: Result<i64, NtpError> = try NtpTimestamp.zero().to_unix_nanos(100i32)
+    assert ovf_era == .Err(.TimestampOverflow)
+    // Int128 variant never overflows even for era 100
+    assert !NtpTimestamp.zero().to_unix_nanos_i128(100i32).is_neg()
+}
+
+test "time_short_q16_and_log2_poll_precision" {
+    let sh: NtpShort = NtpShort.new(1u16, 0x8000u16) // 1.5 s
+    assert sh.to_raw() == 0x0001_8000u32
+    assert NtpShort.from_raw(sh.to_raw()) == sh
+    assert sh.to_nanos() == 1_500_000_000u64
+    assert sh.to_micros() == 1_500_000u64
+    assert sh.to_duration().to_raw() == 0x0000_0001_8000_0000i64
+    assert NtpShort.from_duration_saturating(sh.to_duration()) == sh
+
+    let wire: [u8; 4] = [0u8; 4]
+    sh.write_be_bytes(mut wire, 0u64)?
+    assert NtpShort.from_be_bytes(wire, 0u64)? == sh
+
+    // Saturation bounds on NtpShort.from_duration_saturating & from_micros
+    assert NtpShort.from_duration_saturating(NtpDuration.from_raw(-1i64)) == NtpShort.zero()
+    assert NtpShort.from_duration_saturating(NtpDuration.from_raw(std.i64.MAX)) == NtpShort.from_raw(0xFFFF_FFFFu32)
+    assert NtpShort.from_micros(500_000u64) == NtpShort.new(0u16, 0x8000u16)
+    assert NtpShort.from_micros(70_000_000_000u64) == NtpShort.from_raw(0xFFFF_FFFFu32)
+
+    // NtpDuration.from_log2 (matching ntpd-rs duration_from_exponent)
+    assert NtpDuration.from_log2(0i8).to_raw() == 0x0000_0001_0000_0000i64
+    assert NtpDuration.from_log2(1i8).to_raw() == 0x0000_0002_0000_0000i64
+    assert NtpDuration.from_log2(-1i8).to_raw() == 0x0000_0000_8000_0000i64
+    assert NtpDuration.from_log2(-32i8).to_raw() == 1i64
+    assert NtpDuration.from_log2(-33i8).to_raw() == 0i64
+    assert NtpDuration.from_log2(-128i8).to_raw() == 0i64
+    assert NtpDuration.from_log2(31i8).to_raw() == std.i64.MAX
+    assert NtpDuration.from_log2(127i8).to_raw() == std.i64.MAX
+
+    // log2 poll seconds & precision nanos
+    assert log2_poll_seconds(4i8) == 16u64
+    assert log2_poll_seconds(6i8) == 64u64
+    assert log2_poll_seconds(10i8) == 1024u64
+    assert log2_poll_seconds(-1i8) == 0u64
+    assert log2_poll_seconds(64i8) == std.u64.MAX
+
+    assert log2_precision_nanos(0i8) == 1_000_000_000u64
+    assert log2_precision_nanos(-1i8) == 500_000_000u64
+    assert log2_precision_nanos(-20i8) == 954u64 // 1e9 / 2^20 = 953.67 -> 954 ns
+    assert log2_precision_nanos(-30i8) == 1u64
+    assert log2_precision_nanos(-64i8) == 0u64
+}
+
+test "time_duration_arithmetic_and_ppm" {
+    let half: NtpDuration = NtpDuration.from_raw(0x8000_0000i64)
+    let (s0, n0): (i32, u32) = half.as_seconds_nanos()
+    assert s0 == 0i32 && n0 == 500_000_000u32
+    assert half.to_nanos() == 500_000_000i64
+    assert half.to_micros() == 500_000i64
+
+    let neg_half: NtpDuration = NtpDuration.from_seconds_nanos(-1i32, 500_000_000u32)?
+    assert neg_half.to_raw() == -0x8000_0000i64
+    assert neg_half.to_nanos() == -500_000_000i64
+    assert neg_half.is_negative()
+    assert neg_half.abs_saturating() == half
+
+    // Symmetric truncation toward zero + i64::MIN safety
+    let min_d: NtpDuration = NtpDuration.from_raw(std.i64.MIN)
+    assert min_d.to_nanos() == -2_147_483_648_000_000_000i64
+    assert min_d.abs_saturating().to_raw() == std.i64.MAX
+
+    // Saturating add/sub never trap
+    let max_d: NtpDuration = NtpDuration.from_raw(std.i64.MAX)
+    assert max_d.saturating_add(half).to_raw() == std.i64.MAX
+    assert min_d.saturating_sub(half).to_raw() == std.i64.MIN
+
+    // Exact PPM scaling (1_000_000 ppm == identity; 15 ppm of 1000s == 15ms)
+    let one_sec: NtpDuration = NtpDuration.from_log2(0i8)
+    assert one_sec.scale_ppm(1_000_000u32) == one_sec
+    let thousand_sec: NtpDuration = NtpDuration.from_nanos(1_000_000_000_000i64)
+    let drift_15ppm: NtpDuration = thousand_sec.scale_ppm(NTP_PHI_PPM)
+    assert drift_15ppm.to_micros_rounded() == 15_000i64
+    assert drift_15ppm.to_nanos_rounded() == 15_000_000i64
+}
+
+test "rfc5905_offset_delay_and_root_distance" {
+    // Classic RFC 5905 exchange: local is 100 ms behind server, RTT = 50 ms, server proc = 1 ms
+    // t1 = 10.000, t2 = 10.125, t3 = 10.126, t4 = 10.051
+    let (t1, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_010i64, 0u32)?
+    let (t2, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_010i64, 125_000_000u32)?
+    let (t3, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_010i64, 126_000_000u32)?
+    let (t4, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_010i64, 51_000_000u32)?
+
+    let sample: NtpClockSample = compute_clock_sample(
+        t1, t2, t3, t4,
+        -20i8, -20i8,
+        NtpShort.from_micros(20_000u64), // 20 ms root_delay
+        NtpShort.from_micros(5_000u64),  // 5 ms root_dispersion
+    )
+    assert sample.offset.to_micros_rounded() == 100_000i64
+    assert sample.offset.to_nanos_rounded() == 100_000_000i64
+    assert sample.delay.to_micros_rounded() == 50_000i64
+    assert sample.delay.to_nanos_rounded() == 50_000_000i64
+    // root_distance = (20ms + 50ms)/2 + 5ms + dispersion (~2 us) = ~40 ms
+    assert sample.root_distance.to_micros_rounded() >= 40_000i64 && sample.root_distance.to_micros_rounded() <= 40_050i64
+
+    // Negative offset: local is 250 ms AHEAD of server, RTT = 20 ms
+    let (n1, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_100i64, 250_000_000u32)?
+    let (n2, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_100i64, 10_000_000u32)?
+    let (n3, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_100i64, 12_000_000u32)?
+    let (n4, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(1_798_704_100i64, 272_000_000u32)?
+    assert compute_offset(n1, n2, n3, n4).to_micros_rounded() == -250_000i64
+    assert compute_delay(n1, n2, n3, n4).to_micros_rounded() == 20_000i64
+
+    // Exchange straddling the 2036-02-07 Era 0 -> Era 1 rollover!
+    let (e1, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(2_085_978_495i64, 990_000_000u32)?
+    let (e2, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(2_085_978_496i64, 5_000_000u32)?
+    let (e3, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(2_085_978_496i64, 6_000_000u32)?
+    let (e4, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_seconds_nanos(2_085_978_496i64, 21_000_000u32)?
+    // t2-t1 = +15ms, t3-t4 = -15ms -> offset = 0, delay = 31ms - 1ms = 30ms
+    assert compute_offset(e1, e2, e3, e4).to_micros_rounded() == 0i64
+    assert compute_delay(e1, e2, e3, e4).to_micros_rounded() == 30_000i64
+
+    // Extreme overflow immunity & exact odd-sum rounding via Int128
+    // d1 = t2 - t1 = i64::MAX, d2 = t3 - t4 = i64::MAX -> (d1 + d2)/2 = i64::MAX (no overflow!)
+    let o_max: NtpDuration = compute_offset(
+        NtpTimestamp.from_raw(0u64),
+        NtpTimestamp.from_raw(0x7FFF_FFFF_FFFF_FFFFu64),
+        NtpTimestamp.from_raw(0x7FFF_FFFF_FFFF_FFFFu64),
+        NtpTimestamp.from_raw(0u64),
+    )
+    assert o_max.to_raw() == std.i64.MAX
+
+    // d1 = 1 tick, d2 = 1 tick -> exact (1 + 1) / 2 = 1 tick (naive d1/2 + d2/2 would give 0!)
+    let o_odd: NtpDuration = compute_offset(
+        NtpTimestamp.from_raw(10u64),
+        NtpTimestamp.from_raw(11u64),
+        NtpTimestamp.from_raw(21u64),
+        NtpTimestamp.from_raw(20u64),
+    )
+    assert o_odd.to_raw() == 1i64
+
+    // Packet root distance RFC 5905 §A.5.1.1: 2s/2 + 0.5s = 1.5s
+    let rd: NtpDuration = compute_packet_root_distance(NtpShort.new(2u16, 0u16), NtpShort.new(0u16, 0x8000u16))
+    assert rd.to_micros() == 1_500_000i64
+}
+
+test "packet_upstream_wire_vectors_v3_and_v4" {
+    // Real Wireshark 'ntp.pcap' NTPv3 client packet (from ntp-parser upstream test suite)
+    let ntpv3_req: [u8; 48] = [
+        0x1bu8, 0x04u8, 0x06u8, 0xf5u8, 0x00u8, 0x00u8, 0x10u8, 0x0du8,
+        0x00u8, 0x00u8, 0x05u8, 0x57u8, 0x82u8, 0xdcu8, 0x18u8, 0x18u8,
+        0xbau8, 0x29u8, 0x66u8, 0x36u8, 0x7du8, 0xd0u8, 0x00u8, 0x00u8,
+        0xbau8, 0x29u8, 0x66u8, 0x36u8, 0x7du8, 0x58u8, 0x40u8, 0x00u8,
+        0xbau8, 0x29u8, 0x66u8, 0x36u8, 0x7du8, 0xd0u8, 0x00u8, 0x00u8,
+        0xbau8, 0x29u8, 0x66u8, 0x76u8, 0x7du8, 0x50u8, 0x50u8, 0x00u8,
+    ]
+    let p3: NtpPacketView = parse_packet(ntpv3_req)?
+    assert p3.header.leap == .NoWarning
+    assert p3.header.version == .V3
+    assert p3.header.mode == .Client
+    assert p3.header.stratum == 4u8
+    assert p3.header.poll == 6i8
+    assert p3.header.precision == -11i8
+    assert p3.header.root_delay.to_raw() == 0x0000_100Du32
+    assert p3.header.root_dispersion.to_raw() == 0x0000_0557u32
+    assert p3.header.reference_id.to_u32_be() == 0x82DC_1818u32
+    assert p3.header.reference_timestamp.to_raw() == 0xBA29_6636_7DD0_0000u64
+    assert p3.header.origin_timestamp.to_raw() == 0xBA29_6636_7D58_4000u64
+    assert p3.header.receive_timestamp.to_raw() == 0xBA29_6636_7DD0_0000u64
+    assert p3.header.transmit_timestamp.to_raw() == 0xBA29_6676_7D50_5000u64
+    assert !p3.has_extensions() && !p3.has_mac()
+
+    // Round-trip re-encode reproduces identical 48 bytes
+    let out3: [u8; 48] = [0u8; 48]
+    let n3: u64 = write_packet_48(mut out3, p3.header)?
+    assert n3 == 48u64 && slice_eq(out3, ntpv3_req)
+
+    // Real NTPv3 symmetric active packet with LI=3, precision=-6
+    let ntp_sym: [u8; 48] = [
+        0xd9u8, 0x00u8, 0x0au8, 0xfau8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x01u8, 0x02u8, 0x90u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0xc5u8, 0x02u8, 0x04u8, 0xecu8, 0xecu8, 0x42u8, 0xeeu8, 0x92u8,
+    ]
+    let ps: NtpPacketView = parse_packet(ntp_sym)?
+    assert ps.header.leap == .Unsynchronized
+    assert ps.header.version == .V3
+    assert ps.header.mode == .SymmetricActive
+    assert ps.header.poll == 10i8
+    assert ps.header.precision == -6i8
+    assert ps.header.root_dispersion.to_raw() == 0x0001_0290u32
+    assert ps.header.transmit_timestamp.to_raw() == 0xC502_04EC_EC42_EE92u64
+}
+
+test "packet_all_leap_versions_modes_and_builders" {
+    // Exhaustive round-trip across all 4 LeapIndicator x 2 NtpVersion x 8 NtpMode
+    let buf: [u8; 48] = [0u8; 48]
+    let li_i: u8 = 0u8
+    while li_i < 4u8 {
+        let li: LeapIndicator = LeapIndicator.from_u8(li_i)?
+        assert li.to_u8() == li_i
+        let m_i: u8 = 0u8
+        while m_i < 8u8 {
+            let mode: NtpMode = NtpMode.from_u8(m_i)?
+            assert mode.to_u8() == m_i
+            let v_i: u8 = 3u8
+            while v_i <= 4u8 {
+                let ver: NtpVersion = NtpVersion.from_u8(v_i)?
+                let hdr: NtpHeader = NtpHeader {
+                    leap: li,
+                    version: ver,
+                    mode,
+                    stratum: 2u8,
+                    poll: 6i8,
+                    precision: -20i8,
+                    root_delay: NtpShort.new(0u16, 100u16),
+                    root_dispersion: NtpShort.new(0u16, 50u16),
+                    reference_id: ReferenceId.from_ipv4(192u8, 0u8, 2u8, 1u8),
+                    reference_timestamp: NtpTimestamp.new(3_900_000_000u32, 1u32),
+                    origin_timestamp: NtpTimestamp.new(3_900_000_001u32, 2u32),
+                    receive_timestamp: NtpTimestamp.new(3_900_000_002u32, 3u32),
+                    transmit_timestamp: NtpTimestamp.new(3_900_000_003u32, 4u32),
+                }
+                let _ = write_packet_48(mut buf, hdr)?
+                let parsed: NtpPacketView = parse_packet(buf)?
+                assert parsed.header == hdr
+                v_i += 1u8
+            }
+            m_i += 1u8
+        }
+        li_i += 1u8
+    }
+
+    // Builders: client_request -> server_response & kiss_response
+    let nonce: NtpTimestamp = NtpTimestamp.from_raw(0x1122_3344_5566_7788u64)
+    let req: NtpHeader = NtpHeader.client_request(.V4, 6i8, nonce)
+    assert req.mode == .Client && req.version == .V4 && req.transmit_timestamp == nonce
+
+    let resp: NtpHeader = NtpHeader.server_response(
+        req, .NoWarning, 1u8, -22i8,
+        NtpShort.zero(), NtpShort.from_micros(500u64),
+        ReferenceId.from_primary(.Gps),
+        NtpTimestamp.new(3_999_000_000u32, 0u32),
+        NtpTimestamp.new(3_999_000_010u32, 0x1000_0000u32),
+        NtpTimestamp.new(3_999_000_010u32, 0x1001_0000u32),
+    )
+    assert resp.mode == .Server && resp.origin_timestamp == nonce && resp.is_synchronized()
+
+    let kod: NtpHeader = NtpHeader.kiss_response(req, .Rate)
+    assert kod.is_kiss() && kod.kiss_code() == .Some(.Rate) && !kod.is_synchronized()
+
+    // Reject unsupported versions (0, 1, 2, 5, 6, 7) and truncated packet
+    let bad_vers: [u8; 6] = [0u8, 1u8, 2u8, 5u8, 6u8, 7u8]
+    let bi: u64 = 0u64
+    while bi < 6u64 {
+        let bv: u8 = bad_vers[bi]
+        buf[0] = (bv << 3u8) | 3u8
+        let rej: Result<NtpPacketView, NtpError> = try parse_packet(buf)
+        assert rej is .Err(.UnsupportedVersion { raw }) && raw == bv
+        bi += 1u64
+    }
+
+    let short_rej: Result<NtpPacketView, NtpError> = try parse_packet(buf[0u64..47u64])
+    assert short_rej is .Err(.Truncated { needed: 48u64, available: 47u64 })
+}
+
+test "packet_stratum_refid_and_kod_decoding" {
+    // Stratum 0 Kiss-o'-Death codes
+    let k_deny: ReferenceId = ReferenceId.from_kiss(.Deny)
+    assert k_deny.decode(0u8) == .KissOfDeath(.Deny)
+    assert k_deny.as_kiss().is_fatal()
+    assert k_deny.is_ascii_code()
+    assert k_deny.to_ascii_str() == "DENY"
+
+    let k_rstr: ReferenceId = ReferenceId.from_kiss(.Rstr)
+    assert k_rstr.as_kiss().is_fatal() && k_rstr.to_ascii_str() == "RSTR"
+
+    let k_rate: ReferenceId = ReferenceId.from_kiss(.Rate)
+    assert k_rate.as_kiss().is_rate_limit() && k_rate.to_ascii_str() == "RATE"
+
+    let k_init: ReferenceId = ReferenceId.from_kiss(.Init)
+    assert k_init.decode(0u8) == .KissOfDeath(.Init) && k_init.to_ascii_str() == "INIT"
+
+    let k_step: ReferenceId = ReferenceId.from_kiss(.Step)
+    assert k_step.decode(0u8) == .KissOfDeath(.Step) && k_step.to_ascii_str() == "STEP"
+
+    let k_ntsn: ReferenceId = ReferenceId.from_kiss(.Ntsn)
+    assert k_ntsn.as_kiss().is_nts_nak() && k_ntsn.to_ascii_str() == "NTSN"
+
+    let k_exp: ReferenceId = ReferenceId.from_bytes([0x58u8, 0x4Eu8, 0x4Fu8, 0x4Eu8]) // "XNON"
+    assert k_exp.decode(0u8) == .KissOfDeath(.Experimental { raw: [0x58u8, 0x4Eu8, 0x4Fu8, 0x4Eu8] })
+
+    // Stratum 1 Primary reference clocks
+    let p_gps: ReferenceId = ReferenceId.from_primary(.Gps)
+    assert p_gps.decode(1u8) == .Primary(.Gps) && p_gps.to_ascii_str() == "GPS"
+    let p_atom: ReferenceId = ReferenceId.from_primary(.Atom)
+    assert p_atom.decode(1u8) == .Primary(.Atom) && p_atom.to_ascii_str() == "ATOM"
+    let p_nist: ReferenceId = ReferenceId.from_primary(.Nist)
+    assert p_nist.decode(1u8) == .Primary(.Nist) && p_nist.to_ascii_str() == "NIST"
+    let p_pps: ReferenceId = ReferenceId.from_primary(.Pps)
+    assert p_pps.decode(1u8) == .Primary(.Pps) && p_pps.to_ascii_str() == "PPS"
+
+    // Stratum 2..=15 IPv4 / IPv6 MD5 hash
+    let sec_ip: ReferenceId = ReferenceId.from_ipv4(129u8, 6u8, 15u8, 28u8)
+    assert sec_ip.decode(2u8) == .Secondary { octets: [129u8, 6u8, 15u8, 28u8] }
+    assert sec_ip.decode(15u8) == .Secondary { octets: [129u8, 6u8, 15u8, 28u8] }
+
+    // Stratum 16 unsynchronized
+    assert sec_ip.decode(16u8) == .Unsynchronized { raw: [129u8, 6u8, 15u8, 28u8] }
+}
+
+test "packet_rfc5905_stratum1_all_primary_sources" {
+    let primaries: [PrimaryRefId; 22] = [
+        .Gps, .Atom, .Nist, .Pps, .Goes, .Gal, .Ptb, .Usno,
+        .Wwv, .Wwvb, .Wwvh, .Dcf, .Msf, .Jjy, .Irig, .Cdma,
+        .Chu, .Acts, .Locl, .Goog, .Sock, .Cptp,
+    ]
+    let i: u64 = 0u64
+    while i < 22u64 {
+        let p: PrimaryRefId = primaries[i]
+        let rid: ReferenceId = ReferenceId.from_primary(p)
+        assert rid.decode(1u8) == .Primary(p)
+        assert rid.is_ascii_code()
+        assert rid.to_ascii_str().len() >= 3u64
+        i += 1u64
+    }
+
+    // Non-ASCII reference ID fails is_ascii_code and returns empty string
+    let bin_rid: ReferenceId = ReferenceId.from_bytes([0xFFu8, 0x01u8, 0x02u8, 0x03u8])
+    assert !bin_rid.is_ascii_code()
+    assert bin_rid.to_ascii_str() == ""
+
+    // All 15 standard KissCodes round-trip cleanly
+    let kisses: [KissCode; 15] = [
+        .Acst, .Auth, .Auto, .Bcst, .Cryp, .Deny, .Drop,
+        .Rstr, .Init, .Mcst, .Nkey, .Rate, .Rmot, .Step, .Ntsn,
+    ]
+    let k: u64 = 0u64
+    while k < 15u64 {
+        let kc: KissCode = kisses[k]
+        let rid: ReferenceId = ReferenceId.from_kiss(kc)
+        assert rid.decode(0u8) == .KissOfDeath(kc)
+        assert rid.to_ascii_str().len() == 4u64
+        k += 1u64
+    }
+}

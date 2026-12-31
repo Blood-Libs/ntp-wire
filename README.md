@@ -1,0 +1,182 @@
+# `ntp_wire` — Pure Blood Zero-Alloc RFC 5905 (NTPv3/v4), RFC 7822 Extension Fields & RFC 8915 NTS Wire Codec
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ntp-wire@v0.1.0 --name ntp_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Clean-room, zero-allocation binary wire codec, exact Q32.32 / Q16.16 fixed-point
+and 128-bit clock offset/delay/distance engine, strict RFC 7822 §7.5 Extension
+Field / Legacy MAC parser, RFC 8915 Network Time Security (NTS) field decoder,
+and canonical slice/growable wire writers for **NTPv3 / NTPv4 (RFC 5905)**,
+**RFC 7822**, and **RFC 8915** in pure **Blood `v0.0.26`**, inspired by
+`pendulum-project/ntpd-rs` (`ntp-proto 1.9.0` / `statime-ntp 2.0.0`).
+
+Core capabilities:
+
+- **NTP Time & Exact Fixed-Point Arithmetic (`time.blood`):**
+  - `Int128`: exact signed two's-complement 128-bit arithmetic eliminating
+    intermediate overflow and 1-ULP truncation error in RFC 5905 offset, delay,
+    PPM dispersion scaling, and multi-era Unix nanosecond math.
+  - `NtpTimestamp` (64-bit Q32.32: `seconds: u32` since `1900-01-01` +
+    `fraction: u32` in `2^-32 s`), wrapping Era 0 → Era 1 (`2036-02-07`)
+    `diff` / `wrapping_add` / `wrapping_sub`, exact 0-ns-error round-trip
+    `to_unix_nanos(era)` / `from_unix_nanos`, `infer_era`, and
+    `truncated_second_bits`.
+  - `NtpDuration` (signed Q32.32 `i64`), `NtpShort` (unsigned Q16.16 `u32` for
+    `root_delay` and `root_dispersion`), `log2` poll/precision helpers, and
+    RFC 5905 §8 / §11.1 `compute_offset` (`theta`), `compute_delay` (`delta`),
+    `compute_packet_root_distance`, and `compute_clock_sample` (`lambda`).
+- **48-Byte NTPv3/NTPv4 Header & Kiss-o'-Death (`packet.blood`):**
+  - `LeapIndicator` (`NoWarning`, `Leap61`, `Leap59`, `Unsynchronized`),
+    `NtpVersion` (`V3`, `V4`), `NtpMode` (`Reserved`, `SymmetricActive`,
+    `SymmetricPassive`, `Client`, `Server`, `Broadcast`, `Control`, `Private`),
+    `stratum`, `poll`, `precision`, `root_delay`, `root_dispersion`, and
+    stratum-aware `ReferenceId` decoding:
+    - Stratum 0: all 15 RFC 5905 §7.4 + RFC 8915 §5.2 **Kiss-o'-Death** codes
+      (`DENY`, `RSTR`, `RATE`, `INIT`, `STEP`, `NTSN`, `ACST`, `AUTH`, `CRYP`,
+      etc., plus experimental `X*`).
+    - Stratum 1: 22 standard IANA/RFC 5905 primary clock ASCII codes (`GPS\0`,
+      `ATOM`, `NIST`, `PPS\0`, `LOCL`, `GOOG`, `SOCK`, `CPTP`, etc.).
+    - Stratum `2..=15`: IPv4 address or first 4 octets of MD5(IPv6).
+    - Stratum `>= 16`: unsynchronized / reserved.
+- **RFC 7822 Extension Fields, RFC 8915 NTS & Legacy MAC (`ext.blood`):**
+  - Strict RFC 7822 §7.5 disambiguation separating 4-byte-aligned extension
+    fields (enforcing `>= 16B` wire minimum and automatic `>= 28B` final-EF
+    requirement when no MAC follows) from trailing Legacy MACs (`4B`
+    crypto-NAK, `12B` legacy DES, `20B` MD5/AES-CMAC, `24B` SHA-1) — immune to
+    adversarial `key_id` byte patterns mimicking extension headers.
+  - Zero-alloc `@derive(Copy)` `ExtFieldIter` (wire `>= 16B` and decrypted NTS
+    inner `>= 4B` per RFC 8915 §5.5), `RawExtFieldView.decode` for
+    `UNIQUE_IDENTIFIER (0x0104)`, `NTS_COOKIE (0x0204)`,
+    `NTS_COOKIE_PLACEHOLDER (0x0304)` (validating all-zero payload),
+    `NTS_AUTHENTICATOR (0x0404)` (`NtsAuthenticatorView`: `nonce_len`,
+    `ciphertext_len`, `nonce`, 4B `nonce_padding`, `ciphertext`,
+    `trailing_padding`), `NO_OPERATION (0x0200 / 0x8200 / 0xC200)`,
+    `PADDING (0xF501)`, and unknown fields preserved as `(field_type, value)`.
+  - Zero-alloc `NtpPacketView`, `parse_packet`, `NtpPacketIter` (`u16 LE`
+    length-prefixed stream framing), and `NtpFixedPacketIter`.
+- **Canonical Zero-Alloc & Growable Wire Writers (`writer.blood`):**
+  - `@derive(Copy)` `SliceNtpWriter` into caller-owned `mut [u8]` and owned
+    `NtpWriter` over `std.bytes.Bytes` with automatic 4-byte zero padding,
+    RFC 7822 §7.5.1.4 final-EF 28-octet padding when finishing without a MAC,
+    and 24-octet padding before a 4-byte crypto-NAK — 100% wire-compatible with
+    `ntpd-rs` (`ntp-proto`) and `rusty_time-core`.
+
+Design highlights:
+
+- **Pure & freestanding:** `caps: []`, `0 unsafe`, `0 extern service`, zero
+  external dependencies (`std` only), zero I/O — runs identically on native
+  LLVM, BIR VM, and freestanding `wasm32-unknown-unknown` (`0` host imports).
+- **Proven zero-allocation hot paths:** `parse_packet`, `ExtFieldIter`,
+  `RawExtFieldView.decode`, `NtpPacketIter`, `SliceNtpWriter`, and RFC 5905
+  time/offset/delay arithmetic perform **0 heap allocations** — proven by
+  `@budget(max_heap_allocs: 0)` tests in the Blood BIR VM.
+
+## Installation
+
+Add `ntp_wire` to your `package.blood`:
+
+```blood
+Package {
+    name: "my_ntp_client"
+    src: "."
+    deps: [
+        Dep { name: "ntp_wire", git: "https://github.com/Blood-Libs/ntp-wire", tag: "v0.1.0", caps: [] }
+    ]
+    caps: []
+}
+```
+
+## Quick Start
+
+### Zero-Alloc NTPv4 + NTS Packet Parsing
+
+```blood
+let pkt: ntp_wire.NtpPacketView = ntp_wire.parse_packet(wire_bytes)?
+let hdr: ntp_wire.NtpHeader = pkt.header
+if hdr.kiss_code() is .Some(code) {
+    let _ = (code.is_fatal(), code.is_rate_limit(), code.is_nts_nak())
+}
+
+let it: ntp_wire.ExtFieldIter = pkt.extensions()
+loop {
+    let .Some(ef) = it.next_typed()? else { break }
+    match ef {
+        .UniqueIdentifier { id } => { let _ = id.len() }
+        .NtsCookie { cookie } => { let _ = cookie.len() }
+        .NtsCookiePlaceholder { cookie_len } => { let _ = cookie_len }
+        .NtsAuthenticator(auth) => { let _ = (auth.nonce.len(), auth.ciphertext.len()) }
+        _ => ()
+    }
+}
+```
+
+### Zero-Alloc Canonical NTS Request Encoding & Offset Calculation
+
+```blood
+let buf: [u8; 256] = [0u8; 256]
+let w: ntp_wire.SliceNtpWriter = ntp_wire.SliceNtpWriter.new()
+let (t1, _): (ntp_wire.NtpTimestamp, i32) = ntp_wire.NtpTimestamp.from_unix_seconds_nanos(1_798_704_000i64, 0u32)?
+let hdr: ntp_wire.NtpHeader = ntp_wire.NtpHeader.client_request(.V4, 6i8, t1)
+
+w.begin_packet(mut buf, hdr)?
+w.push_unique_identifier(mut buf, [0xAAu8; 32])?
+w.push_nts_cookie(mut buf, [0xBBu8; 64])?
+w.push_nts_cookie_placeholder(mut buf, 64u16)?
+let pkt_len: u64 = w.finish_packet(mut buf)?
+
+let sample: ntp_wire.NtpClockSample = ntp_wire.compute_clock_sample(
+    t1, t2, t3, t4, -20i8, -20i8, hdr.root_delay, hdr.root_dispersion,
+)
+let _ = (pkt_len, sample.offset.to_micros_rounded(), sample.delay.to_micros_rounded())
+```
+
+## Module Overview
+
+| File | Responsibility |
+|---|---|
+| `error.blood` | Zero-alloc `NtpError` taxonomy, checked `u64` math, 4-byte alignment, and big-endian load/store helpers |
+| `time.blood` | `Int128`, `NtpTimestamp` (Q32.32 + multi-era Unix nanos), `NtpDuration`, `NtpShort` (Q16.16), `log2` poll/precision, and RFC 5905 §8/§11.1 offset/delay/distance |
+| `packet.blood` | `LeapIndicator`, `NtpVersion`, `NtpMode`, `KissCode`, `PrimaryRefId`, `ReferenceId`, `NtpHeader` parse/write/builders |
+| `ext.blood` | Strict RFC 7822 §7.5 EF vs MAC disambiguation, `ExtFieldIter`, `NtsAuthenticatorView`, `TypedExtFieldView`, `NtpPacketView`, `parse_packet`, `NtpPacketIter`, `NtpFixedPacketIter` |
+| `writer.blood` | Zero-alloc `SliceNtpWriter` and growable `NtpWriter` with automatic 4B alignment & RFC 7822 §7.5.1.4 final-EF padding |
+| `time_packet_tests.blood` | Q32.32/Q16.16, era rollover, Unix nanos, RFC 5905 offset/delay/distance, Wireshark vectors, modes/strata/KoD tests |
+| `ext_writer_tests.blood` | Upstream `ntpd-rs` vectors, NTS fields, RFC 7822 MAC disambiguation, 28B auto-padding, decrypted inner EFs, and stream framing tests |
+| `property_tests.blood` | `@budget(max_heap_allocs: 0)` proofs, `std.Tape` property round-trips/wrapping laws, and zero-trap fuzzing |
+
+## Coverage & Parity vs Upstream (`ntpd-rs` / `ntp-proto`)
+
+| Capability | `ntp_wire` (Blood) | `ntpd-rs` / `ntp-proto 1.9.0` (Rust) |
+|---|---|---|
+| Q32.32 `NtpTimestamp` & wrapping `NtpDuration` + Q16.16 `NtpShort` | Complete (0-alloc + exact `Int128` multi-era Unix nanos & offset/delay) | Complete |
+| 48-byte NTPv3 & NTPv4 header, all 8 modes, strata, Stratum 1 ASCII & Stratum 0 KoD (`DENY`/`RSTR`/`RATE`/`INIT`/`STEP`/`NTSN`) | Complete (0-alloc) | Complete |
+| RFC 7822 §7.5 Extension Fields vs Legacy MAC (`4B`/`12B`/`20B`/`24B`) disambiguation | Complete (0-alloc `ExtFieldIter` + automatic 28B/24B final-EF padding) | Complete (`Vec`-backed `ExtensionFieldData`) |
+| RFC 8915 NTS wire fields (`0x0104` UniqueId, `0x0204` Cookie, `0x0304` Placeholder with zero-check, `0x0404` Authenticator nonce/ct/padding) | Complete (0-alloc views & writers + decrypted inner short EF iterator) | Complete |
+| AEAD AES-SIV-CMAC-256 encryption/decryption & NTS-KE TLS 1.3 handshake | Out of scope (pure wire codec; crypto/TLS stays in host layer) | In `ntp-proto` (`rustls` + `aes-siv`) |
+| UDP sockets, OS clock steering (`adjtimex`), Kalman filter daemon, draft NTPv5 | Out of scope (freestanding `caps: []` wire core) | In `ntpd` / `statime` daemon |
+
+## Limitations
+
+- **Pure protocol wire codec (`caps: []`):** AEAD cryptographic operations
+  (`AEAD_AES_SIV_CMAC_256`), TLS 1.3 NTS-KE key exchange, UDP sockets, and OS
+  clock discipline servos are intentionally outside this freestanding wire
+  package so callers can compose their own crypto/transport layer on native or
+  `wasm32-unknown-unknown`.
+- **NTPv5 draft (`draft-ietf-ntp-ntpv5`):** Only standardized RFC 1305 NTPv3
+  and RFC 5905 / RFC 7822 / RFC 8915 NTPv4 packets are accepted; NTPv5 draft
+  headers (`version == 5`) are rejected with `UnsupportedVersion { raw: 5 }`.
+
+## Verification
+
+```sh
+blood check
+blood test --engine vm
+blood lint
+```
+
+## License & Credits
+
+Licensed under the **Apache License, Version 2.0** (`LICENSE`). See `NOTICE.md`
+for upstream attribution to `pendulum-project/ntpd-rs` /
+`trifectatechfoundation/statime` (`Apache-2.0 OR MIT`) and RFC 5905 / RFC 7822 /
+RFC 8915 credits.

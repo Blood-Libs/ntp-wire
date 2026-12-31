@@ -1,0 +1,534 @@
+/// Unit tests for `ext.blood` and `writer.blood`:
+/// - RFC 7822 §7.5 Extension Field vs Legacy MAC disambiguation
+/// - RFC 8915 NTS (`UNIQUE_IDENTIFIER`, `NTS_COOKIE`, `NTS_COOKIE_PLACEHOLDER`,
+///   `NTS_AUTHENTICATOR` with nonce/ciphertext padding)
+/// - `NO_OPERATION`, `PADDING`, unknown EFs, decrypted inner short EFs
+/// - `SliceNtpWriter` vs `NtpWriter` byte-for-byte parity & auto-28B last-EF padding
+/// - `NtpPacketIter` & `NtpFixedPacketIter` stream framing
+namespace ntp_wire
+
+priv fn sample_v4_header() -> NtpHeader {
+    NtpHeader.client_request(.V4, 6i8, NtpTimestamp.from_raw(0xE8AA_BBCC_1122_3344u64))
+}
+
+test "ext_upstream_ntpd_rs_vectors" {
+    // Upstream ntpd-rs extension_fields.rs exact byte vectors (with 20B trailing MAC so min EF = 16B)
+    let hdr: NtpHeader = sample_v4_header()
+    let data16: [u8; 16] = [
+        0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8,
+        8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8,
+    ]
+    let digest16: [u8; 16] = [0xAAu8; 16]
+
+    let buf: [u8; 256] = [0u8; 256]
+    let w: SliceNtpWriter = SliceNtpWriter.new()
+    w.begin_packet(mut buf, hdr)?
+    w.push_unique_identifier(mut buf, data16)?
+    w.push_nts_cookie(mut buf, data16)?
+    w.push_nts_cookie_placeholder(mut buf, 16u16)?
+    w.push_no_operation(mut buf, data16)?
+    w.push_padding_field(mut buf, 20u16)?
+    w.push_ext_field(mut buf, 0x002Au16, data16)?
+    w.push_legacy_mac(mut buf, 42u32, digest16)?
+    let n: u64 = w.finish_packet(mut buf)?
+
+    // Header 48 + 6 * 20B EFs + 20B MAC = 188 bytes
+    assert n == 188u64
+
+    // Check exact wire header bytes matching ntpd-rs tests:
+    // UniqueId: [1, 4, 0, 20, 0..15]
+    assert buf[48] == 1u8 && buf[49] == 4u8 && buf[50] == 0u8 && buf[51] == 20u8
+    // NtsCookie: [2, 4, 0, 20, 0..15]
+    assert buf[68] == 2u8 && buf[69] == 4u8 && buf[70] == 0u8 && buf[71] == 20u8
+    // NtsCookiePlaceholder: [3, 4, 0, 20, 0..0]
+    assert buf[88] == 3u8 && buf[89] == 4u8 && buf[90] == 0u8 && buf[91] == 20u8
+    // Unknown 42: [0, 42, 0, 20, 0..15]
+    assert buf[148] == 0u8 && buf[149] == 42u8 && buf[150] == 0u8 && buf[151] == 20u8
+
+    let pkt: NtpPacketView = parse_packet(buf[0u64..n])?
+    assert pkt.ext_count == 6u64
+    let .Some(mac) = pkt.mac else { assert false }
+    assert mac.key_id == 42u32 && mac.kind == .Md5OrAesCmac && slice_eq(mac.digest, digest16)
+
+    let it: ExtFieldIter = pkt.extensions()
+    let .Some(t1) = it.next_typed()? else { assert false }
+    match t1 { .UniqueIdentifier { id } => assert slice_eq(id, data16), _ => assert false }
+    let .Some(t2) = it.next_typed()? else { assert false }
+    match t2 { .NtsCookie { cookie } => assert slice_eq(cookie, data16), _ => assert false }
+    let .Some(t3) = it.next_typed()? else { assert false }
+    match t3 { .NtsCookiePlaceholder { cookie_len } => assert cookie_len == 16u16, _ => assert false }
+    let .Some(t4) = it.next_typed()? else { assert false }
+    match t4 { .NoOperation { field_type, payload } => assert field_type == EXT_NO_OPERATION && slice_eq(payload, data16), _ => assert false }
+    let .Some(t5) = it.next_typed()? else { assert false }
+    match t5 { .Padding { wire_len } => assert wire_len == 20u64, _ => assert false }
+    let .Some(t6) = it.next_typed()? else { assert false }
+    match t6 { .Unknown { field_type, value } => assert field_type == 42u16 && slice_eq(value, data16), _ => assert false }
+    assert it.next()? is .None
+}
+
+test "ext_nts_cookie_placeholder_zero_validation" {
+    let hdr: NtpHeader = sample_v4_header()
+    let buf: [u8; 128] = [0u8; 128]
+    let w: SliceNtpWriter = SliceNtpWriter.new()
+    w.begin_packet(mut buf, hdr)?
+    w.push_nts_cookie_placeholder(mut buf, 32u16)?
+    let n: u64 = w.finish_packet(mut buf)?
+    assert n == 48u64 + 36u64
+
+    // Valid all-zero placeholder decodes cleanly
+    let pkt: NtpPacketView = parse_packet(buf[0u64..n])?
+    let it: ExtFieldIter = pkt.extensions()
+    let .Some(ef) = it.next_typed()? else { assert false }
+    match ef {
+        .NtsCookiePlaceholder { cookie_len } => assert cookie_len == 32u16,
+        _ => assert false,
+    }
+
+    // Mutate one byte inside the placeholder body to non-zero -> must fail MalformedCookiePlaceholder
+    buf[60] = 0x01u8
+    let pkt_bad: NtpPacketView = parse_packet(buf[0u64..n])?
+    let it_bad: ExtFieldIter = pkt_bad.extensions()
+    let bad_res: Result<Option<TypedExtFieldView>, NtpError> = try it_bad.next_typed()
+    assert bad_res is .Err(.MalformedCookiePlaceholder)
+}
+
+test "ext_nts_authenticator_decoding_and_padding" {
+    let hdr: NtpHeader = sample_v4_header()
+    let buf: [u8; 256] = [0u8; 256]
+
+    // Case 1: unaligned nonce (13B -> 3B zero pad) and unaligned ciphertext (19B -> 1B zero pad)
+    let nonce13: [u8; 13] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8]
+    let ct19: [u8; 19] = [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+        0x20u8, 0x21u8, 0x22u8,
+    ]
+    let w: SliceNtpWriter = SliceNtpWriter.new()
+    w.begin_packet(mut buf, hdr)?
+    w.push_nts_authenticator(mut buf, nonce13, ct19)?
+    let n1: u64 = w.finish_packet(mut buf)?
+    // Wire length = 48 + 4(EF hdr) + 4(lens) + 16(padded nonce) + 20(padded ct) = 92B
+    assert n1 == 92u64
+
+    let p1: NtpPacketView = parse_packet(buf[0u64..n1])?
+    let it1: ExtFieldIter = p1.extensions()
+    let .Some(t1) = it1.next_typed()? else { assert false }
+    match t1 {
+        .NtsAuthenticator(auth) => {
+            assert auth.nonce_len == 13u16
+            assert auth.ciphertext_len == 19u16
+            assert slice_eq(auth.nonce, nonce13)
+            assert slice_eq(auth.ciphertext, ct19)
+            assert auth.nonce_padding.len() == 3u64 && slice_is_all_zero(auth.nonce_padding)
+            assert auth.trailing_padding.len() == 1u64 && slice_is_all_zero(auth.trailing_padding)
+        }
+        _ => assert false,
+    }
+
+    // Case 2: short authenticator (4B nonce + 4B ct = 16B EF) without MAC -> auto-padded to 28B!
+    w.reset()
+    let nonce4: [u8; 4] = [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]
+    let ct4: [u8; 4] = [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8]
+    w.begin_packet(mut buf, hdr)?
+    w.push_nts_authenticator(mut buf, nonce4, ct4)?
+    let n2: u64 = w.finish_packet(mut buf)?
+    assert n2 == 48u64 + 28u64
+    let p2: NtpPacketView = parse_packet(buf[0u64..n2])?
+    let it2: ExtFieldIter = p2.extensions()
+    let .Some(t2) = it2.next_typed()? else { assert false }
+    match t2 {
+        .NtsAuthenticator(auth) => {
+            assert slice_eq(auth.nonce, nonce4)
+            assert slice_eq(auth.ciphertext, ct4)
+            assert auth.trailing_padding.len() == 12u64 && slice_is_all_zero(auth.trailing_padding)
+        }
+        _ => assert false,
+    }
+
+    // Case 3: malformed authenticator whose declared ciphertext_len overflows body
+    let bad_body: [u8; 12] = [0u8, 4u8, 0u8, 16u8, 1u8, 2u8, 3u8, 4u8, 0u8, 0u8, 0u8, 0u8]
+    let bad_auth: Result<NtsAuthenticatorView, NtpError> = try NtsAuthenticatorView.parse(bad_body)
+    assert bad_auth is .Err(.MalformedNtsAuthenticator { nonce_len: 4u16, ciphertext_len: 16u16, body_len: 12u64 })
+}
+
+test "ext_rfc7822_legacy_mac_disambiguation" {
+    let hdr: NtpHeader = sample_v4_header()
+    let buf: [u8; 128] = [0u8; 128]
+    let w: SliceNtpWriter = SliceNtpWriter.new()
+
+    // 1. 4B crypto-NAK
+    w.begin_packet(mut buf, hdr)?
+    w.push_legacy_mac(mut buf, 0u32, [])?
+    let n_nak: u64 = w.finish_packet(mut buf)?
+    assert n_nak == 52u64
+    let p_nak: NtpPacketView = parse_packet(buf[0u64..n_nak])?
+    let .Some(m_nak) = p_nak.mac else { assert false }
+    assert m_nak.kind == .CryptoNak && m_nak.key_id == 0u32 && m_nak.digest.len() == 0u64
+
+    // 2. 12B legacy NTPv3 DES MAC
+    w.reset()
+    let v3_hdr: NtpHeader = NtpHeader.client_request(.V3, 6i8, NtpTimestamp.from_raw(12345u64))
+    let des8: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    w.begin_packet(mut buf, v3_hdr)?
+    w.push_legacy_mac(mut buf, 7u32, des8)?
+    let n_des: u64 = w.finish_packet(mut buf)?
+    assert n_des == 60u64
+    let p_des: NtpPacketView = parse_packet(buf[0u64..n_des])?
+    let .Some(m_des) = p_des.mac else { assert false }
+    assert m_des.kind == .Des && m_des.key_id == 7u32 && slice_eq(m_des.digest, des8)
+
+    // 3. Adversarial 20B MAC whose key_id = 0x0104_0014 mimics a valid 20B UniqueId EF header!
+    // RFC 7822 §7.5: remaining <= 24 octets MUST ALWAYS be parsed as a MAC, never as an EF!
+    w.reset()
+    let md5_16: [u8; 16] = [0x55u8; 16]
+    w.begin_packet(mut buf, hdr)?
+    w.push_legacy_mac(mut buf, 0x0104_0014u32, md5_16)?
+    let n_adv20: u64 = w.finish_packet(mut buf)?
+    assert n_adv20 == 68u64
+    let p_adv20: NtpPacketView = parse_packet(buf[0u64..n_adv20])?
+    assert !p_adv20.has_extensions()
+    let .Some(m_adv20) = p_adv20.mac else { assert false }
+    assert m_adv20.kind == .Md5OrAesCmac && m_adv20.key_id == 0x0104_0014u32 && slice_eq(m_adv20.digest, md5_16)
+
+    // 4. Adversarial 24B SHA-1 MAC whose key_id = 0x0204_0018 mimics a 24B NtsCookie EF header!
+    w.reset()
+    let sha20: [u8; 20] = [0x99u8; 20]
+    w.begin_packet(mut buf, hdr)?
+    w.push_legacy_mac(mut buf, 0x0204_0018u32, sha20)?
+    let n_adv24: u64 = w.finish_packet(mut buf)?
+    assert n_adv24 == 72u64
+    let p_adv24: NtpPacketView = parse_packet(buf[0u64..n_adv24])?
+    assert !p_adv24.has_extensions()
+    let .Some(m_adv24) = p_adv24.mac else { assert false }
+    assert m_adv24.kind == .Sha1 && m_adv24.key_id == 0x0204_0018u32 && slice_eq(m_adv24.digest, sha20)
+}
+
+test "ext_rfc7822_last_ef_28b_auto_padding" {
+    let hdr: NtpHeader = sample_v4_header()
+    let tiny: [u8; 5] = [0x41u8, 0x42u8, 0x43u8, 0x44u8, 0x45u8]
+
+    // Without MAC: single short EF is automatically padded to 28 bytes (48 + 28 = 76)
+    let sbuf: [u8; 128] = [0u8; 128]
+    let sw: SliceNtpWriter = SliceNtpWriter.new()
+    sw.begin_packet(mut sbuf, hdr)?
+    sw.push_unique_identifier(mut sbuf, tiny)?
+    let sn: u64 = sw.finish_packet(mut sbuf)?
+    assert sn == 76u64
+
+    let nw: NtpWriter = NtpWriter.new()
+    nw.begin_packet(hdr)?
+    nw.push_unique_identifier(tiny)?
+    let nn: u64 = nw.finish_packet()?
+    assert nn == 76u64
+    assert slice_eq(sbuf[0u64..sn], nw.view_of())
+
+    // Parses back cleanly as 1 EF with wire_len == 28
+    let pkt: NtpPacketView = parse_packet(sbuf[0u64..sn])?
+    assert pkt.ext_count == 1u64 && !pkt.has_mac()
+    let it: ExtFieldIter = pkt.extensions()
+    let .Some(ef) = it.next()? else { assert false }
+    assert ef.wire_len() == 28u64
+    assert slice_eq(ef.value[0u64..5u64], tiny)
+    assert slice_is_all_zero(ef.value[5u64..24u64])
+
+    // Two short EFs without MAC: first stays 16B, second auto-pads to 28B (48 + 16 + 28 = 92)
+    sw.reset()
+    nw.clear()
+    sw.begin_packet(mut sbuf, hdr)?
+    sw.push_unique_identifier(mut sbuf, tiny)?
+    sw.push_no_operation(mut sbuf, tiny)?
+    let sn2: u64 = sw.finish_packet(mut sbuf)?
+
+    nw.begin_packet(hdr)?
+    nw.push_unique_identifier(tiny)?
+    nw.push_no_operation(tiny)?
+    let nn2: u64 = nw.finish_packet()?
+    assert sn2 == 92u64 && nn2 == 92u64 && slice_eq(sbuf[0u64..sn2], nw.view_of())
+
+    let pkt2: NtpPacketView = parse_packet(sbuf[0u64..sn2])?
+    assert pkt2.ext_count == 2u64 && !pkt2.has_mac()
+    let it2: ExtFieldIter = pkt2.extensions()
+    let .Some(ef_a) = it2.next()? else { assert false }
+    let .Some(ef_b) = it2.next()? else { assert false }
+    assert ef_a.wire_len() == 16u64 && ef_b.wire_len() == 28u64
+
+    // Single short EF WITH 20B MAC: stays 16B (48 + 16 + 20 = 84)
+    sw.reset()
+    nw.clear()
+    let mac16: [u8; 16] = [0x33u8; 16]
+    sw.begin_packet(mut sbuf, hdr)?
+    sw.push_unique_identifier(mut sbuf, tiny)?
+    sw.push_legacy_mac(mut sbuf, 9u32, mac16)?
+    let sn3: u64 = sw.finish_packet(mut sbuf)?
+
+    nw.begin_packet(hdr)?
+    nw.push_unique_identifier(tiny)?
+    nw.push_legacy_mac(9u32, mac16)?
+    let nn3: u64 = nw.finish_packet()?
+    assert sn3 == 84u64 && nn3 == 84u64 && slice_eq(sbuf[0u64..sn3], nw.view_of())
+}
+
+test "ext_full_nts_client_request_and_server_response" {
+    let hdr: NtpHeader = sample_v4_header()
+    let uid: [u8; 32] = [0xABu8; 32]
+    let cookie: [u8; 64] = [0xCDu8; 64]
+    let nonce: [u8; 16] = [0x11u8; 16]
+    let tag: [u8; 16] = [0xEEu8; 16]
+
+    let sbuf: [u8; 512] = [0u8; 512]
+    let sw: SliceNtpWriter = SliceNtpWriter.new()
+    sw.begin_packet(mut sbuf, hdr)?
+    sw.push_unique_identifier(mut sbuf, uid)?
+    sw.push_nts_cookie(mut sbuf, cookie)?
+    sw.push_nts_cookie_placeholder(mut sbuf, 64u16)?
+    sw.push_nts_cookie_placeholder(mut sbuf, 64u16)?
+    sw.push_nts_authenticator(mut sbuf, nonce, tag)?
+    let sn: u64 = sw.finish_packet(mut sbuf)?
+
+    let nw: NtpWriter = NtpWriter.with_capacity(512u64)
+    nw.begin_packet(hdr)?
+    nw.push_unique_identifier(uid)?
+    nw.push_nts_cookie(cookie)?
+    nw.push_nts_cookie_placeholder(64u16)?
+    nw.push_nts_cookie_placeholder(64u16)?
+    nw.push_nts_authenticator(nonce, tag)?
+    let nn: u64 = nw.finish_packet()?
+
+    assert sn == nn
+    assert slice_eq(sbuf[0u64..sn], nw.view_of())
+    // 48 + 36(uid) + 68(cookie) + 68(ph1) + 68(ph2) + 40(auth) = 328 bytes
+    assert sn == 328u64
+
+    let pkt: NtpPacketView = parse_packet(sbuf[0u64..sn])?
+    assert pkt.ext_count == 5u64 && !pkt.has_mac()
+    let it: ExtFieldIter = pkt.extensions()
+    let .Some(e1) = it.next_typed()? else { assert false }
+    match e1 { .UniqueIdentifier { id } => assert slice_eq(id, uid), _ => assert false }
+    let .Some(e2) = it.next_typed()? else { assert false }
+    match e2 { .NtsCookie { cookie: c } => assert slice_eq(c, cookie), _ => assert false }
+    let .Some(e3) = it.next_typed()? else { assert false }
+    match e3 { .NtsCookiePlaceholder { cookie_len } => assert cookie_len == 64u16, _ => assert false }
+    let .Some(e4) = it.next_typed()? else { assert false }
+    match e4 { .NtsCookiePlaceholder { cookie_len } => assert cookie_len == 64u16, _ => assert false }
+    let .Some(e5) = it.next_typed()? else { assert false }
+    match e5 {
+        .NtsAuthenticator(a) => assert slice_eq(a.nonce, nonce) && slice_eq(a.ciphertext, tag),
+        _ => assert false,
+    }
+    assert it.next()? is .None
+}
+
+test "ext_decrypted_inner_short_fields" {
+    // RFC 8915 §5.5: inner EFs inside AEAD plaintext may be arbitrarily short (>= 4B, 4B aligned)
+    let plain: [u8; 64] = [0u8; 64]
+    let n1: u64 = write_decrypted_ext_field(mut plain, 0u64, EXT_PADDING, [])? // 4B total
+    let n2: u64 = write_decrypted_ext_field(mut plain, n1, EXT_NTS_COOKIE, [1u8, 2u8, 3u8])? // 8B total (1B pad)
+    assert n1 == 4u64 && n2 == 8u64
+
+    let it: ExtFieldIter = ExtFieldIter.new_decrypted(plain[0u64..n1 + n2])
+    let .Some(f1) = it.next_typed()? else { assert false }
+    match f1 { .Padding { wire_len } => assert wire_len == 4u64, _ => assert false }
+    let .Some(f2) = it.next_typed()? else { assert false }
+    match f2 {
+        .NtsCookie { cookie } => {
+            assert cookie.len() == 4u64
+            assert cookie[0] == 1u8 && cookie[1] == 2u8 && cookie[2] == 3u8 && cookie[3] == 0u8
+        }
+        _ => assert false,
+    }
+    assert it.is_empty()
+}
+
+test "ext_rejection_invalid_and_corrupted_packets" {
+    let hdr: NtpHeader = sample_v4_header()
+    let base: [u8; 96] = [0u8; 96]
+    let _ = write_packet_48(mut base, hdr)?
+
+    // 1. Unaligned EF length (30 bytes, not multiple of 4)
+    store_u16_be(mut base, 48u64, EXT_UNIQUE_IDENTIFIER)
+    store_u16_be(mut base, 50u64, 30u16)
+    let r_unaligned: Result<NtpPacketView, NtpError> = try parse_packet(base[0u64..78u64])
+    assert r_unaligned is .Err(.UnalignedExtFieldLength { length: 30u16, .. })
+
+    // 2. Short EF (< 16B) on wire when remaining > 24
+    store_u16_be(mut base, 50u64, 12u16)
+    let r_short: Result<NtpPacketView, NtpError> = try parse_packet(base[0u64..76u64])
+    assert r_short is .Err(.InvalidExtFieldLength { length: 12u16, min_required: 16u16, .. })
+
+    // 3. Truncated EF (declared 64B, only 28B available)
+    store_u16_be(mut base, 50u64, 64u16)
+    let r_trunc: Result<NtpPacketView, NtpError> = try parse_packet(base[0u64..76u64])
+    assert r_trunc is .Err(.TruncatedExtField { declared: 64u16, available: 28u64, .. })
+
+    // 4. Two 16B EFs with NO MAC (total trailer = 32B): second 16B falls into <=24B MAC zone -> InvalidMacLength(16)
+    store_u16_be(mut base, 48u64, EXT_UNIQUE_IDENTIFIER)
+    store_u16_be(mut base, 50u64, 16u16)
+    store_u16_be(mut base, 64u64, EXT_NO_OPERATION)
+    store_u16_be(mut base, 66u64, 16u16)
+    let r_last16: Result<NtpPacketView, NtpError> = try parse_packet(base[0u64..80u64])
+    assert r_last16 is .Err(.InvalidMacLength { length: 16u64 })
+
+    // 5. Invalid trailing MAC lengths (1, 3, 7, 19, 23 bytes)
+    let bad_lens: [u64; 5] = [1u64, 3u64, 7u64, 19u64, 23u64]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let ml: u64 = bad_lens[i]
+        let r_mac: Result<NtpPacketView, NtpError> = try parse_packet(base[0u64..48u64 + ml])
+        assert r_mac is .Err(.InvalidMacLength { length }) && length == ml
+        i += 1u64
+    }
+
+    // 6. NTPv3 with >24B trailer rejected as ExtensionNotAllowedInV3
+    let v3_hdr: NtpHeader = NtpHeader.client_request(.V3, 6i8, NtpTimestamp.zero())
+    let _ = write_packet_48(mut base, v3_hdr)?
+    store_u16_be(mut base, 48u64, EXT_UNIQUE_IDENTIFIER)
+    store_u16_be(mut base, 50u64, 28u16)
+    let r_v3: Result<NtpPacketView, NtpError> = try parse_packet(base[0u64..76u64])
+    assert r_v3 is .Err(.ExtensionNotAllowedInV3)
+}
+
+test "writer_state_and_buffer_errors" {
+    let hdr_v4: NtpHeader = sample_v4_header()
+    let hdr_v3: NtpHeader = NtpHeader.client_request(.V3, 6i8, NtpTimestamp.zero())
+    let buf: [u8; 96] = [0u8; 96]
+    let w: SliceNtpWriter = SliceNtpWriter.new()
+
+    // finish_packet before begin_packet fails
+    let r_fin: Result<u64, NtpError> = try w.finish_packet(mut buf)
+    assert r_fin == .Err(.InvalidWriterState)
+
+    // Extension field in NTPv3 fails
+    w.begin_packet(mut buf, hdr_v3)?
+    let r_v3_ef: Result<(), NtpError> = try w.push_unique_identifier(mut buf, [1u8; 16])
+    assert r_v3_ef == .Err(.ExtensionNotAllowedInV3)
+    let _ = w.finish_packet(mut buf)?
+
+    // Extension field after legacy MAC fails
+    w.reset()
+    w.begin_packet(mut buf, hdr_v4)?
+    w.push_legacy_mac(mut buf, 1u32, [0u8; 16])?
+    let r_after_mac: Result<(), NtpError> = try w.push_no_operation(mut buf, [0u8; 12])
+    assert r_after_mac == .Err(.InvalidWriterState)
+    let _ = w.finish_packet(mut buf)?
+
+    // BufferTooSmall when auto-padding last EF from 16B to 28B on a 64B buffer
+    let tight: [u8; 64] = [0u8; 64]
+    w.reset()
+    w.begin_packet(mut tight, hdr_v4)?
+    w.push_unique_identifier(mut tight, [1u8; 12])? // fits at 64B
+    let r_tight: Result<u64, NtpError> = try w.finish_packet(mut tight) // needs 76B for RFC 7822 §7.5.1.4 28B last EF
+    assert r_tight == .Err(.BufferTooSmall { needed: 76u64, available: 64u64 })
+}
+
+test "stream_framing_ntp_packet_iter_and_fixed" {
+    let h1: NtpHeader = NtpHeader.client_request(.V4, 6i8, NtpTimestamp.new(3_900_000_001u32, 0u32))
+    let h2: NtpHeader = NtpHeader.kiss_response(h1, .Deny)
+    let h3: NtpHeader = NtpHeader.client_request(.V3, 4i8, NtpTimestamp.new(3_900_000_002u32, 0u32))
+
+    // Build u16 LE length-prefixed stream with 3 heterogeneous packets
+    let p1: NtpWriter = NtpWriter.new()
+    p1.begin_packet(h1)?
+    p1.push_unique_identifier([0x42u8; 32])?
+    let _ = p1.finish_packet()?
+
+    let p2: NtpWriter = NtpWriter.new()
+    p2.begin_packet(h2)?
+    let _ = p2.finish_packet()?
+
+    let p3: NtpWriter = NtpWriter.new()
+    p3.begin_packet(h3)?
+    p3.push_legacy_mac(5u32, [0x77u8; 16])?
+    let _ = p3.finish_packet()?
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    stream.push_u16_le(p1.len().to_u16())
+    stream.push_bytes(p1.view_of())
+    stream.push_u16_le(p2.len().to_u16())
+    stream.push_bytes(p2.view_of())
+    stream.push_u16_le(p3.len().to_u16())
+    stream.push_bytes(p3.view_of())
+
+    let it: NtpPacketIter = NtpPacketIter.new(stream.view_of())
+    let count: u64 = 0u64
+    loop {
+        let .Some(pkt) = it.next()? else { break }
+        if count == 0u64 {
+            assert pkt.header == h1 && pkt.ext_count == 1u64
+        } else if count == 1u64 {
+            assert pkt.header == h2 && pkt.header.kiss_code() == .Some(.Deny)
+        } else if count == 2u64 {
+            assert pkt.header == h3 && pkt.has_mac()
+        }
+        count += 1u64
+    }
+    assert count == 3u64 && it.is_empty()
+
+    // Fixed 48B back-to-back stream
+    let fixed: [u8; 96] = [0u8; 96]
+    h1.write_slice(mut fixed, 0u64)?
+    h2.write_slice(mut fixed, 48u64)?
+    let fit: NtpFixedPacketIter = NtpFixedPacketIter.new(fixed)
+    let .Some(f1) = fit.next()? else { assert false }
+    let .Some(f2) = fit.next()? else { assert false }
+    assert f1.header == h1 && f2.header == h2
+    assert fit.next()? is .None
+}
+
+test "ext_all_ef_types_and_into_vec" {
+    let codes: [u16; 9] = [
+        EXT_UNIQUE_IDENTIFIER,
+        EXT_NTS_COOKIE,
+        EXT_NTS_COOKIE_PLACEHOLDER,
+        EXT_NTS_AUTHENTICATOR,
+        EXT_NO_OPERATION,
+        EXT_NO_OPERATION_RESPONSE,
+        EXT_NO_OPERATION_ERROR,
+        EXT_PADDING,
+        0x1234u16,
+    ]
+    let i: u64 = 0u64
+    while i < 9u64 {
+        let c: u16 = codes[i]
+        assert ExtFieldType.from_u16(c).to_u16() == c
+        i += 1u64
+    }
+
+    let nw: NtpWriter = NtpWriter.new()
+    nw.begin_packet(sample_v4_header())?
+    nw.push_ext_field(EXT_NO_OPERATION_RESPONSE, [0xAAu8; 24])?
+    let n: u64 = nw.finish_packet()?
+    let owned: Vec<u8> = NtpWriter.into_vec(move nw)
+    assert owned.len() == n
+    let pkt: NtpPacketView = parse_packet(owned)?
+    let it: ExtFieldIter = pkt.extensions()
+    let .Some(ef) = it.next_typed()? else { assert false }
+    match ef {
+        .NoOperation { field_type, payload } => {
+            assert field_type == EXT_NO_OPERATION_RESPONSE && payload.len() == 24u64
+        }
+        _ => assert false,
+    }
+}
+
+test "stream_framing_truncation_and_zero_len_errors" {
+    // 1-byte truncated u16 LE length prefix
+    let it1: NtpPacketIter = NtpPacketIter.new([0x30u8])
+    let r1: Result<Option<NtpPacketView>, NtpError> = try it1.next()
+    assert r1 is .Err(.Truncated { needed: 2u64, available: 1u64 })
+
+    // Zero-length frame rejected
+    let it2: NtpPacketIter = NtpPacketIter.new([0u8, 0u8])
+    let r2: Result<Option<NtpPacketView>, NtpError> = try it2.next()
+    assert r2 is .Err(.Truncated { needed: 48u64, available: 0u64 })
+
+    // Declared 48B frame with only 10 bytes present
+    let short_frame: [u8; 12] = [48u8, 0u8, 0x23u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let it3: NtpPacketIter = NtpPacketIter.new(short_frame)
+    let r3: Result<Option<NtpPacketView>, NtpError> = try it3.next()
+    assert r3 is .Err(.Truncated { needed: 48u64, available: 10u64 })
+
+    // Fixed 48B iterator with 20 trailing bytes fails Truncated
+    let fit: NtpFixedPacketIter = NtpFixedPacketIter.new([0x23u8; 20])
+    let r4: Result<Option<NtpPacketView>, NtpError> = try fit.next()
+    assert r4 is .Err(.Truncated { needed: 48u64, available: 20u64 })
+}

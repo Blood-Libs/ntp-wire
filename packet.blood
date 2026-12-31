@@ -1,0 +1,733 @@
+/// RFC 5905 §7.3–§7.4 48-Byte NTPv3/NTPv4 Packet Header, Leap Indicator,
+/// Association Mode, Reference Identifier decoder (Stratum 0 Kiss-o'-Death,
+/// Stratum 1 Primary ASCII clocks, Stratum 2..=15 IPv4/MD5(IPv6)), and
+/// zero-allocation header serialization/deserialization over `[u8]`.
+namespace ntp_wire
+
+/// Fixed wire size of an NTPv3 / NTPv4 header (48 octets, RFC 5905 §7.3).
+pub const NTP_HEADER_LEN: u64 = 48u64
+
+/// Standard IANA UDP port for NTP (123).
+pub const NTP_DEFAULT_PORT: u16 = 123u16
+
+/// Stratum 0: unspecified or Kiss-o'-Death (RFC 5905 §7.3 Table 3).
+pub const NTP_STRATUM_UNSPECIFIED: u8 = 0u8
+/// Stratum 1: primary reference server (GPS, ATOM, PPS, etc.).
+pub const NTP_STRATUM_PRIMARY: u8 = 1u8
+/// Maximum valid secondary server stratum (15).
+pub const NTP_STRATUM_MAX_SECONDARY: u8 = 15u8
+/// Stratum 16: unsynchronized (`MAXSTRAT`).
+pub const NTP_STRATUM_UNSYNCHRONIZED: u8 = 16u8
+
+// ---------------------------------------------------------------------------
+// 1. LeapIndicator, NtpVersion, NtpMode (RFC 5905 §7.3)
+// ---------------------------------------------------------------------------
+
+/// 2-bit Leap Indicator (`LI`) warning of an impending leap second (RFC 5905 §7.3).
+@derive(Copy, Eq, Show)
+pub enum LeapIndicator {
+    /// `0`: no warning.
+    NoWarning
+    /// `1`: last minute of the day has 61 seconds.
+    Leap61
+    /// `2`: last minute of the day has 59 seconds.
+    Leap59
+    /// `3`: unknown / clock unsynchronized (alarm condition).
+    Unsynchronized
+}
+
+/// Decodes a 2-bit leap indicator (`0..=3`), failing on values `>= 4`.
+@inline(always)
+pub fn LeapIndicator.from_u8(v: u8) -> LeapIndicator fails { NtpError } {
+    match v {
+        0u8 => .NoWarning,
+        1u8 => .Leap61,
+        2u8 => .Leap59,
+        3u8 => .Unsynchronized,
+        raw => fail .InvalidLeapIndicator { raw },
+    }
+}
+
+/// Decodes the low 2 bits into `LeapIndicator` (infallible).
+@inline(always)
+pub fn LeapIndicator.from_bits(bits: u8) -> LeapIndicator {
+    match bits & 0x03u8 {
+        0u8 => .NoWarning,
+        1u8 => .Leap61,
+        2u8 => .Leap59,
+        _ => .Unsynchronized,
+    }
+}
+
+/// Encodes `LeapIndicator` to its 2-bit wire value (`0..=3`).
+@inline(always)
+pub fn LeapIndicator.to_u8(li: LeapIndicator) -> u8 {
+    match li {
+        .NoWarning => 0u8,
+        .Leap61 => 1u8,
+        .Leap59 => 2u8,
+        .Unsynchronized => 3u8,
+    }
+}
+
+/// Returns `true` if `li != .Unsynchronized`.
+@inline(always)
+pub fn LeapIndicator.is_synchronized(li: LeapIndicator) -> bool {
+    match li {
+        .Unsynchronized => false,
+        .NoWarning | .Leap61 | .Leap59 => true,
+    }
+}
+
+/// Supported NTP protocol wire versions (`V3 = 3`, `V4 = 4`).
+@derive(Copy, Eq, Show)
+pub enum NtpVersion {
+    /// NTP version 3 (RFC 1305).
+    V3
+    /// NTP version 4 (RFC 5905 / RFC 7822 / RFC 8915).
+    V4
+}
+
+/// Decodes a 3-bit NTP version number (`3` or `4`), failing with `UnsupportedVersion` otherwise.
+@inline(always)
+pub fn NtpVersion.from_u8(v: u8) -> NtpVersion fails { NtpError } {
+    match v {
+        3u8 => .V3,
+        4u8 => .V4,
+        raw => fail .UnsupportedVersion { raw },
+    }
+}
+
+/// Encodes `NtpVersion` to its wire integer (`3` or `4`).
+@inline(always)
+pub fn NtpVersion.to_u8(ver: NtpVersion) -> u8 {
+    match ver {
+        .V3 => 3u8,
+        .V4 => 4u8,
+    }
+}
+
+/// 3-bit NTP Association Mode (RFC 5905 §7.3 Table 2).
+@derive(Copy, Eq, Show)
+pub enum NtpMode {
+    /// `0`: reserved.
+    Reserved
+    /// `1`: symmetric active.
+    SymmetricActive
+    /// `2`: symmetric passive.
+    SymmetricPassive
+    /// `3`: client.
+    Client
+    /// `4`: server.
+    Server
+    /// `5`: broadcast.
+    Broadcast
+    /// `6`: NTP control message.
+    Control
+    /// `7`: reserved for private use.
+    Private
+}
+
+/// Decodes a 3-bit association mode (`0..=7`), failing on values `>= 8`.
+@inline(always)
+pub fn NtpMode.from_u8(v: u8) -> NtpMode fails { NtpError } {
+    match v {
+        0u8 => .Reserved,
+        1u8 => .SymmetricActive,
+        2u8 => .SymmetricPassive,
+        3u8 => .Client,
+        4u8 => .Server,
+        5u8 => .Broadcast,
+        6u8 => .Control,
+        7u8 => .Private,
+        raw => fail .InvalidMode { raw },
+    }
+}
+
+/// Decodes the low 3 bits into `NtpMode` (infallible).
+@inline(always)
+pub fn NtpMode.from_bits(bits: u8) -> NtpMode {
+    match bits & 0x07u8 {
+        0u8 => .Reserved,
+        1u8 => .SymmetricActive,
+        2u8 => .SymmetricPassive,
+        3u8 => .Client,
+        4u8 => .Server,
+        5u8 => .Broadcast,
+        6u8 => .Control,
+        _ => .Private,
+    }
+}
+
+/// Encodes `NtpMode` to its 3-bit wire value (`0..=7`).
+@inline(always)
+pub fn NtpMode.to_u8(m: NtpMode) -> u8 {
+    match m {
+        .Reserved => 0u8,
+        .SymmetricActive => 1u8,
+        .SymmetricPassive => 2u8,
+        .Client => 3u8,
+        .Server => 4u8,
+        .Broadcast => 5u8,
+        .Control => 6u8,
+        .Private => 7u8,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. ReferenceId, Kiss-o'-Death (RFC 5905 §7.4, RFC 8915 §5.2) & Stratum 1
+// ---------------------------------------------------------------------------
+
+/// 4-character ASCII Kiss-o'-Death (`KoD`) code carried in `reference_id` when
+/// `stratum == 0` (RFC 5905 §7.4 Table 5 + RFC 8915 §5.2 `NTSN`).
+@derive(Copy, Eq, Show)
+pub enum KissCode {
+    /// `"ACST"`: association belongs to a unicast server.
+    Acst
+    /// `"AUTH"`: server authentication failed.
+    Auth
+    /// `"AUTO"`: Autokey sequence failed.
+    Auto
+    /// `"BCST"`: association belongs to a broadcast server.
+    Bcst
+    /// `"CRYP"`: cryptographic authentication or identification failed.
+    Cryp
+    /// `"DENY"`: access denied by remote server (client MUST stop polling).
+    Deny
+    /// `"DROP"`: lost peer in symmetric mode.
+    Drop
+    /// `"RSTR"`: access denied due to local policy (client MUST stop polling).
+    Rstr
+    /// `"INIT"`: association has not yet synchronized for the first time.
+    Init
+    /// `"MCST"`: association belongs to a dynamically discovered server.
+    Mcst
+    /// `"NKEY"`: no key found.
+    Nkey
+    /// `"RATE"`: rate exceeded (client MUST reduce poll interval).
+    Rate
+    /// `"RMOT"`: alteration of association from a remote host.
+    Rmot
+    /// `"STEP"`: a step change in system time has occurred.
+    Step
+    /// `"NTSN"`: Network Time Security negative-acknowledgment (RFC 8915 §5.2).
+    Ntsn
+    /// Experimental kiss code starting with ASCII `'X'` (RFC 5905 §7.4).
+    Experimental { pub raw: [u8; 4] }
+    /// Unspecified or non-standard 4-byte stratum-0 reference ID.
+    Unknown { pub raw: [u8; 4] }
+}
+
+/// Decodes 4 big-endian bytes into `KissCode`.
+pub fn KissCode.from_bytes(b: [u8; 4]) -> KissCode {
+    let u: u32 = (b[0].to_u32() << 24u32)
+        | (b[1].to_u32() << 16u32)
+        | (b[2].to_u32() << 8u32)
+        | b[3].to_u32()
+    match u {
+        0x4143_5354u32 => .Acst, // "ACST"
+        0x4155_5448u32 => .Auth, // "AUTH"
+        0x4155_544Fu32 => .Auto, // "AUTO"
+        0x4243_5354u32 => .Bcst, // "BCST"
+        0x4352_5950u32 => .Cryp, // "CRYP"
+        0x4445_4E59u32 => .Deny, // "DENY"
+        0x4452_4F50u32 => .Drop, // "DROP"
+        0x5253_5452u32 => .Rstr, // "RSTR"
+        0x494E_4954u32 => .Init, // "INIT"
+        0x4D43_5354u32 => .Mcst, // "MCST"
+        0x4E4B_4559u32 => .Nkey, // "NKEY"
+        0x5241_5445u32 => .Rate, // "RATE"
+        0x524D_4F54u32 => .Rmot, // "RMOT"
+        0x5354_4550u32 => .Step, // "STEP"
+        0x4E54_534Eu32 => .Ntsn, // "NTSN"
+        _ => {
+            if b[0] == 0x58u8 { // 'X'
+                .Experimental { raw: b }
+            } else {
+                .Unknown { raw: b }
+            }
+        }
+    }
+}
+
+/// Encodes `KissCode` back to its 4-byte wire representation.
+pub fn KissCode.to_bytes(k: KissCode) -> [u8; 4] {
+    match k {
+        .Acst => [0x41u8, 0x43u8, 0x53u8, 0x54u8],
+        .Auth => [0x41u8, 0x55u8, 0x54u8, 0x48u8],
+        .Auto => [0x41u8, 0x55u8, 0x54u8, 0x4Fu8],
+        .Bcst => [0x42u8, 0x43u8, 0x53u8, 0x54u8],
+        .Cryp => [0x43u8, 0x52u8, 0x59u8, 0x50u8],
+        .Deny => [0x44u8, 0x45u8, 0x4Eu8, 0x59u8],
+        .Drop => [0x44u8, 0x52u8, 0x4Fu8, 0x50u8],
+        .Rstr => [0x52u8, 0x53u8, 0x54u8, 0x52u8],
+        .Init => [0x49u8, 0x4Eu8, 0x49u8, 0x54u8],
+        .Mcst => [0x4Du8, 0x43u8, 0x53u8, 0x54u8],
+        .Nkey => [0x4Eu8, 0x4Bu8, 0x45u8, 0x59u8],
+        .Rate => [0x52u8, 0x41u8, 0x54u8, 0x45u8],
+        .Rmot => [0x52u8, 0x4Du8, 0x4Fu8, 0x54u8],
+        .Step => [0x53u8, 0x54u8, 0x45u8, 0x50u8],
+        .Ntsn => [0x4Eu8, 0x54u8, 0x53u8, 0x4Eu8],
+        .Experimental { raw } => raw,
+        .Unknown { raw } => raw,
+    }
+}
+
+/// Returns `true` if RFC 5905 §7.4 mandates demobilizing the association (`DENY` or `RSTR`).
+@inline(always)
+pub fn KissCode.is_fatal(k: KissCode) -> bool {
+    match k {
+        .Deny | .Rstr => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if the server requested poll backoff (`RATE`).
+@inline(always)
+pub fn KissCode.is_rate_limit(k: KissCode) -> bool {
+    match k {
+        .Rate => true,
+        _ => false,
+    }
+}
+
+/// Returns `true` if this is an RFC 8915 NTS NAK (`NTSN`).
+@inline(always)
+pub fn KissCode.is_nts_nak(k: KissCode) -> bool {
+    match k {
+        .Ntsn => true,
+        _ => false,
+    }
+}
+
+/// Standard IANA / RFC 5905 Stratum 1 primary reference clock identifiers.
+@derive(Copy, Eq, Show)
+pub enum PrimaryRefId {
+    /// `"GPS\0"`: Global Positioning System.
+    Gps
+    /// `"ATOM"`: Atomic clock (generic).
+    Atom
+    /// `"NIST"`: NIST telephone modem.
+    Nist
+    /// `"PPS\0"`: Generic pulse-per-second.
+    Pps
+    /// `"GOES"`: Geosynchronous Orbit Environment Satellite.
+    Goes
+    /// `"GAL\0"`: Galileo Positioning System.
+    Gal
+    /// `"PTB\0"`: PTB (Germany) telephone modem.
+    Ptb
+    /// `"USNO"`: USNO telephone modem.
+    Usno
+    /// `"WWV\0"`: HF Radio 2.5/5/10/15/20 MHz.
+    Wwv
+    /// `"WWVB"`: LF Radio 60 kHz.
+    Wwvb
+    /// `"WWVH"`: HF Radio (Hawaii).
+    Wwvh
+    /// `"DCF\0"`: LF Radio 77.5 kHz (Germany).
+    Dcf
+    /// `"MSF\0"`: LF Radio 60 kHz (UK).
+    Msf
+    /// `"JJY\0"`: LF Radio 40/60 kHz (Japan).
+    Jjy
+    /// `"IRIG"`: Inter-Range Instrumentation Group.
+    Irig
+    /// `"CDMA"`: Code Division Multiple Access.
+    Cdma
+    /// `"CHU\0"`: HF Radio (Canada).
+    Chu
+    /// `"ACTS"`: Automated Computer Time Service.
+    Acts
+    /// `"LOCL"`: Uncalibrated local clock.
+    Locl
+    /// `"GOOG"`: Google Public NTP smear/atomic clock.
+    Goog
+    /// `"SOCK"`: Local clock via UNIX socket (`ntpd-rs`).
+    Sock
+    /// `"CPTP"`: Client-Server PTP (`statime`).
+    Cptp
+    /// Any other 4-byte Stratum 1 ASCII reference identifier.
+    Other { pub raw: [u8; 4] }
+}
+
+/// Decodes 4 big-endian bytes into `PrimaryRefId`.
+pub fn PrimaryRefId.from_bytes(b: [u8; 4]) -> PrimaryRefId {
+    let u: u32 = (b[0].to_u32() << 24u32)
+        | (b[1].to_u32() << 16u32)
+        | (b[2].to_u32() << 8u32)
+        | b[3].to_u32()
+    match u {
+        0x4750_5300u32 => .Gps,  // "GPS\0"
+        0x4154_4F4Du32 => .Atom, // "ATOM"
+        0x4E49_5354u32 => .Nist, // "NIST"
+        0x5050_5300u32 => .Pps,  // "PPS\0"
+        0x474F_4553u32 => .Goes, // "GOES"
+        0x4741_4C00u32 => .Gal,  // "GAL\0"
+        0x5054_4200u32 => .Ptb,  // "PTB\0"
+        0x5553_4E4Fu32 => .Usno, // "USNO"
+        0x5757_5600u32 => .Wwv,  // "WWV\0"
+        0x5757_5642u32 => .Wwvb, // "WWVB"
+        0x5757_5648u32 => .Wwvh, // "WWVH"
+        0x4443_4600u32 => .Dcf,  // "DCF\0"
+        0x4D53_4600u32 => .Msf,  // "MSF\0"
+        0x4A4A_5900u32 => .Jjy,  // "JJY\0"
+        0x4952_4947u32 => .Irig, // "IRIG"
+        0x4344_4D41u32 => .Cdma, // "CDMA"
+        0x4348_5500u32 => .Chu,  // "CHU\0"
+        0x4143_5453u32 => .Acts, // "ACTS"
+        0x4C4F_434Cu32 => .Locl, // "LOCL"
+        0x474F_4F47u32 => .Goog, // "GOOG"
+        0x534F_434Bu32 => .Sock, // "SOCK"
+        0x4350_5450u32 => .Cptp, // "CPTP"
+        _ => .Other { raw: b },
+    }
+}
+
+/// Encodes `PrimaryRefId` back to its 4-byte wire representation.
+pub fn PrimaryRefId.to_bytes(p: PrimaryRefId) -> [u8; 4] {
+    match p {
+        .Gps => [0x47u8, 0x50u8, 0x53u8, 0x00u8],
+        .Atom => [0x41u8, 0x54u8, 0x4Fu8, 0x4Du8],
+        .Nist => [0x4Eu8, 0x49u8, 0x53u8, 0x54u8],
+        .Pps => [0x50u8, 0x50u8, 0x53u8, 0x00u8],
+        .Goes => [0x47u8, 0x4Fu8, 0x45u8, 0x53u8],
+        .Gal => [0x47u8, 0x41u8, 0x4Cu8, 0x00u8],
+        .Ptb => [0x50u8, 0x54u8, 0x42u8, 0x00u8],
+        .Usno => [0x55u8, 0x53u8, 0x4Eu8, 0x4Fu8],
+        .Wwv => [0x57u8, 0x57u8, 0x56u8, 0x00u8],
+        .Wwvb => [0x57u8, 0x57u8, 0x56u8, 0x42u8],
+        .Wwvh => [0x57u8, 0x57u8, 0x56u8, 0x48u8],
+        .Dcf => [0x44u8, 0x43u8, 0x46u8, 0x00u8],
+        .Msf => [0x4Du8, 0x53u8, 0x46u8, 0x00u8],
+        .Jjy => [0x4Au8, 0x4Au8, 0x59u8, 0x00u8],
+        .Irig => [0x49u8, 0x52u8, 0x49u8, 0x47u8],
+        .Cdma => [0x43u8, 0x44u8, 0x4Du8, 0x41u8],
+        .Chu => [0x43u8, 0x48u8, 0x55u8, 0x00u8],
+        .Acts => [0x41u8, 0x43u8, 0x54u8, 0x53u8],
+        .Locl => [0x4Cu8, 0x4Fu8, 0x43u8, 0x4Cu8],
+        .Goog => [0x47u8, 0x4Fu8, 0x4Fu8, 0x47u8],
+        .Sock => [0x53u8, 0x4Fu8, 0x43u8, 0x4Bu8],
+        .Cptp => [0x43u8, 0x50u8, 0x54u8, 0x50u8],
+        .Other { raw } => raw,
+    }
+}
+
+/// Stratum-disambiguated interpretation of the 4-byte NTP Reference Identifier.
+@derive(Copy, Eq, Show)
+pub enum ReferenceIdKind {
+    /// Stratum 0: Kiss-o'-Death ASCII code (`DENY`, `RSTR`, `RATE`, `INIT`, `STEP`, `NTSN`, ...).
+    KissOfDeath(KissCode)
+    /// Stratum 1: primary reference clock ASCII identifier (`GPS`, `ATOM`, `NIST`, `PPS`, ...).
+    Primary(PrimaryRefId)
+    /// Stratum 2..=15: IPv4 address or first 4 octets of MD5(IPv6 address).
+    Secondary { pub octets: [u8; 4] }
+    /// Stratum `>= 16`: unsynchronized / reserved.
+    Unsynchronized { pub raw: [u8; 4] }
+}
+
+/// 4-byte NTP Reference Identifier (network byte order).
+@derive(Copy, Eq, Show)
+pub struct ReferenceId {
+    pub bytes: [u8; 4]
+}
+
+/// Zero reference ID (`0.0.0.0`).
+@inline(always)
+pub fn ReferenceId.zero() -> ReferenceId {
+    ReferenceId { bytes: [0u8, 0u8, 0u8, 0u8] }
+}
+
+/// Constructs a `ReferenceId` from 4 network-order bytes.
+@inline(always)
+pub fn ReferenceId.from_bytes(bytes: [u8; 4]) -> ReferenceId {
+    ReferenceId { bytes }
+}
+
+/// Constructs a `ReferenceId` from a big-endian `u32`.
+@inline(always)
+pub fn ReferenceId.from_u32_be(v: u32) -> ReferenceId {
+    ReferenceId {
+        bytes: [
+            ((v >> 24u32) & 0xFFu32).to_u8(),
+            ((v >> 16u32) & 0xFFu32).to_u8(),
+            ((v >> 8u32) & 0xFFu32).to_u8(),
+            (v & 0xFFu32).to_u8(),
+        ],
+    }
+}
+
+/// Constructs a `ReferenceId` from IPv4 octets `a.b.c.d`.
+@inline(always)
+pub fn ReferenceId.from_ipv4(a: u8, b: u8, c: u8, d: u8) -> ReferenceId {
+    ReferenceId { bytes: [a, b, c, d] }
+}
+
+/// Constructs a `ReferenceId` from a `KissCode`.
+@inline(always)
+pub fn ReferenceId.from_kiss(code: KissCode) -> ReferenceId {
+    ReferenceId { bytes: code.to_bytes() }
+}
+
+/// Constructs a `ReferenceId` from a Stratum 1 `PrimaryRefId`.
+@inline(always)
+pub fn ReferenceId.from_primary(primary: PrimaryRefId) -> ReferenceId {
+    ReferenceId { bytes: primary.to_bytes() }
+}
+
+/// Packs `ReferenceId` into a big-endian `u32`.
+@inline(always)
+pub fn ReferenceId.to_u32_be(r: ReferenceId) -> u32 {
+    (r.bytes[0].to_u32() << 24u32)
+        | (r.bytes[1].to_u32() << 16u32)
+        | (r.bytes[2].to_u32() << 8u32)
+        | r.bytes[3].to_u32()
+}
+
+/// Interprets `ReferenceId` according to packet `stratum` (RFC 5905 §7.3).
+@inline(always)
+pub fn ReferenceId.decode(r: ReferenceId, stratum: u8) -> ReferenceIdKind {
+    if stratum == 0u8 {
+        .KissOfDeath(KissCode.from_bytes(r.bytes))
+    } else if stratum == 1u8 {
+        .Primary(PrimaryRefId.from_bytes(r.bytes))
+    } else if stratum <= NTP_STRATUM_MAX_SECONDARY {
+        .Secondary { octets: r.bytes }
+    } else {
+        .Unsynchronized { raw: r.bytes }
+    }
+}
+
+/// Decodes `ReferenceId` as a `KissCode` directly.
+@inline(always)
+pub fn ReferenceId.as_kiss(r: ReferenceId) -> KissCode {
+    KissCode.from_bytes(r.bytes)
+}
+
+/// Decodes `ReferenceId` as a `PrimaryRefId` directly.
+@inline(always)
+pub fn ReferenceId.as_primary(r: ReferenceId) -> PrimaryRefId {
+    PrimaryRefId.from_bytes(r.bytes)
+}
+
+/// Returns `true` if `ReferenceId` consists of printable ASCII bytes (`0x20..=0x7E`)
+/// followed by optional trailing `0x00` padding (RFC 5905 left-justified zero-padded ASCII).
+pub fn ReferenceId.is_ascii_code(r: ReferenceId) -> bool {
+    let seen_nul: bool = false
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let b: u8 = r.bytes[i]
+        if b == 0u8 {
+            seen_nul = true
+        } else {
+            if seen_nul || b < 0x20u8 || b > 0x7Eu8 {
+                return false
+            }
+        }
+        i += 1u64
+    }
+    r.bytes[0] != 0u8
+}
+
+/// Formats a printable ASCII reference ID (trimming trailing NUL bytes) into an owned `str`.
+pub fn ReferenceId.to_ascii_str(r: ReferenceId) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let b: u8 = r.bytes[i]
+        if b == 0u8 {
+            break
+        }
+        if b >= 0x20u8 && b <= 0x7Eu8 {
+            out.push_byte(b)
+        } else {
+            return ""
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 3. NtpHeader — 48-Byte NTPv3 / NTPv4 Fixed Header (RFC 5905 §7.3 Figure 8)
+// ---------------------------------------------------------------------------
+
+/// 48-byte fixed NTPv3 / NTPv4 packet header (RFC 5905 §7.3).
+@derive(Copy, Eq, Show)
+pub struct NtpHeader {
+    pub leap: LeapIndicator
+    pub version: NtpVersion
+    pub mode: NtpMode
+    pub stratum: u8
+    pub poll: i8
+    pub precision: i8
+    pub root_delay: NtpShort
+    pub root_dispersion: NtpShort
+    pub reference_id: ReferenceId
+    pub reference_timestamp: NtpTimestamp
+    pub origin_timestamp: NtpTimestamp
+    pub receive_timestamp: NtpTimestamp
+    pub transmit_timestamp: NtpTimestamp
+}
+
+/// Parses a 48-byte NTPv3 or NTPv4 fixed header from `buf[0..48]` (zero allocation).
+@inline(always)
+pub fn NtpHeader.parse(buf: [u8]) -> NtpHeader fails { NtpError } {
+    if buf.len() < NTP_HEADER_LEN {
+        fail .Truncated { needed: NTP_HEADER_LEN, available: buf.len() }
+    }
+    let b0: u8 = buf[0]
+    let leap: LeapIndicator = LeapIndicator.from_bits(b0 >> 6u8)
+    let version: NtpVersion = NtpVersion.from_u8((b0 >> 3u8) & 0x07u8)?
+    let mode: NtpMode = NtpMode.from_bits(b0)
+
+    NtpHeader {
+        leap,
+        version,
+        mode,
+        stratum: buf[1],
+        poll: buf[2].to_i8(),
+        precision: buf[3].to_i8(),
+        root_delay: NtpShort.from_raw(read_u32_be(buf, 4u64)),
+        root_dispersion: NtpShort.from_raw(read_u32_be(buf, 8u64)),
+        reference_id: ReferenceId { bytes: [buf[12], buf[13], buf[14], buf[15]] },
+        reference_timestamp: NtpTimestamp.from_raw(read_u64_be(buf, 16u64)),
+        origin_timestamp: NtpTimestamp.from_raw(read_u64_be(buf, 24u64)),
+        receive_timestamp: NtpTimestamp.from_raw(read_u64_be(buf, 32u64)),
+        transmit_timestamp: NtpTimestamp.from_raw(read_u64_be(buf, 40u64)),
+    }
+}
+
+/// Serializes the 48-byte NTPv3 / NTPv4 header directly into `dst[at..at+48]` (zero allocation).
+@inline(always)
+pub fn NtpHeader.write_slice(h: NtpHeader, mut dst: [u8], at: u64) fails { NtpError } {
+    if at > dst.len() || dst.len() - at < NTP_HEADER_LEN {
+        fail .BufferTooSmall {
+            needed: NTP_HEADER_LEN,
+            available: if at >= dst.len() { 0u64 } else { dst.len() - at },
+        }
+    }
+    dst[at] = (h.leap.to_u8() << 6u8) | (h.version.to_u8() << 3u8) | h.mode.to_u8()
+    dst[at + 1u64] = h.stratum
+    dst[at + 2u64] = h.poll.to_u8()
+    dst[at + 3u64] = h.precision.to_u8()
+    store_u32_be(mut dst, at + 4u64, h.root_delay.to_raw())
+    store_u32_be(mut dst, at + 8u64, h.root_dispersion.to_raw())
+    dst[at + 12u64] = h.reference_id.bytes[0]
+    dst[at + 13u64] = h.reference_id.bytes[1]
+    dst[at + 14u64] = h.reference_id.bytes[2]
+    dst[at + 15u64] = h.reference_id.bytes[3]
+    store_u64_be(mut dst, at + 16u64, h.reference_timestamp.to_raw())
+    store_u64_be(mut dst, at + 24u64, h.origin_timestamp.to_raw())
+    store_u64_be(mut dst, at + 32u64, h.receive_timestamp.to_raw())
+    store_u64_be(mut dst, at + 40u64, h.transmit_timestamp.to_raw())
+}
+
+/// Builds a canonical client request header (`mode = Client`, `stratum = 0`,
+/// caller-supplied `transmit_timestamp` nonce).
+pub fn NtpHeader.client_request(
+    version: NtpVersion,
+    poll: i8,
+    transmit_timestamp: NtpTimestamp,
+) -> NtpHeader {
+    NtpHeader {
+        leap: .NoWarning,
+        version,
+        mode: .Client,
+        stratum: 0u8,
+        poll,
+        precision: 0i8,
+        root_delay: NtpShort.zero(),
+        root_dispersion: NtpShort.zero(),
+        reference_id: ReferenceId.zero(),
+        reference_timestamp: NtpTimestamp.zero(),
+        origin_timestamp: NtpTimestamp.zero(),
+        receive_timestamp: NtpTimestamp.zero(),
+        transmit_timestamp,
+    }
+}
+
+/// Builds a server timestamp response header echoing `request.transmit_timestamp`
+/// as `origin_timestamp` and `request.poll` per RFC 5905.
+pub fn NtpHeader.server_response(
+    request: NtpHeader,
+    leap: LeapIndicator,
+    stratum: u8,
+    precision: i8,
+    root_delay: NtpShort,
+    root_dispersion: NtpShort,
+    reference_id: ReferenceId,
+    reference_timestamp: NtpTimestamp,
+    receive_timestamp: NtpTimestamp,
+    transmit_timestamp: NtpTimestamp,
+) -> NtpHeader {
+    NtpHeader {
+        leap,
+        version: request.version,
+        mode: .Server,
+        stratum,
+        poll: request.poll,
+        precision,
+        root_delay,
+        root_dispersion,
+        reference_id,
+        reference_timestamp,
+        origin_timestamp: request.transmit_timestamp,
+        receive_timestamp,
+        transmit_timestamp,
+    }
+}
+
+/// Builds a Stratum 0 Kiss-o'-Death server response header (`DENY`, `RSTR`, `RATE`, `NTSN`, ...).
+pub fn NtpHeader.kiss_response(request: NtpHeader, code: KissCode) -> NtpHeader {
+    NtpHeader {
+        leap: .Unsynchronized,
+        version: request.version,
+        mode: .Server,
+        stratum: 0u8,
+        poll: request.poll,
+        precision: 0i8,
+        root_delay: NtpShort.zero(),
+        root_dispersion: NtpShort.zero(),
+        reference_id: ReferenceId.from_kiss(code),
+        reference_timestamp: NtpTimestamp.zero(),
+        origin_timestamp: request.transmit_timestamp,
+        receive_timestamp: NtpTimestamp.zero(),
+        transmit_timestamp: NtpTimestamp.zero(),
+    }
+}
+
+/// Returns `true` if `stratum == 0` (unspecified / Kiss-o'-Death).
+@inline(always)
+pub fn NtpHeader.is_kiss(h: NtpHeader) -> bool {
+    h.stratum == 0u8
+}
+
+/// Returns `.Some(KissCode)` when `stratum == 0`, or `.None` otherwise.
+@inline(always)
+pub fn NtpHeader.kiss_code(h: NtpHeader) -> Option<KissCode> {
+    if h.stratum == 0u8 {
+        .Some(h.reference_id.as_kiss())
+    } else {
+        .None
+    }
+}
+
+/// Decodes `reference_id` according to `h.stratum`.
+@inline(always)
+pub fn NtpHeader.reference_id_kind(h: NtpHeader) -> ReferenceIdKind {
+    h.reference_id.decode(h.stratum)
+}
+
+/// Returns `true` if the server reports a synchronized clock (`leap != Unsynchronized`
+/// and `1 <= stratum <= 15`).
+@inline(always)
+pub fn NtpHeader.is_synchronized(h: NtpHeader) -> bool {
+    h.leap.is_synchronized() && h.stratum >= 1u8 && h.stratum <= NTP_STRATUM_MAX_SECONDARY
+}
+
+/// Computes the packet's root distance `root_delay / 2 + root_dispersion` (RFC 5905 §A.5.1.1).
+@inline(always)
+pub fn NtpHeader.root_distance(h: NtpHeader) -> NtpDuration {
+    compute_packet_root_distance(h.root_delay, h.root_dispersion)
+}

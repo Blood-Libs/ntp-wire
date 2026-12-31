@@ -1,0 +1,193 @@
+/// Zero-allocation error taxonomy (`NtpError`), checked arithmetic, alignment
+/// utilities, and fast big-endian binary helpers for RFC 5905 (NTPv3/NTPv4),
+/// RFC 7822 (NTP Extension Fields), and RFC 8915 (NTS).
+///
+/// Every error variant is `@derive(Copy, Eq, Show)` so zero-allocation parsers,
+/// iterators, clock arithmetic, writers, and `@budget(max_heap_allocs: 0)`
+/// callers never allocate on any path.
+namespace ntp_wire
+
+/// All recoverable wire parsing, validation, time conversion, and encoding errors
+/// for NTPv3/NTPv4 (RFC 5905), Extension Fields (RFC 7822), and NTS (RFC 8915).
+@derive(Copy, Eq, Show)
+pub enum NtpError {
+    /// Input buffer ended before the required number of bytes was available.
+    Truncated { pub needed: u64, pub available: u64 }
+    /// Caller-supplied destination buffer was too small for the encoded packet or field.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Packet carried an NTP version other than 3 or 4.
+    UnsupportedVersion { pub raw: u8 }
+    /// Leap indicator value exceeded the 2-bit range `0..=3`.
+    InvalidLeapIndicator { pub raw: u8 }
+    /// Association mode value exceeded the 3-bit range `0..=7`.
+    InvalidMode { pub raw: u8 }
+    /// Extension field declared a length smaller than the required minimum (`4` or `16` or `28`).
+    InvalidExtFieldLength { pub field_type: u16, pub length: u16, pub min_required: u16 }
+    /// Extension field declared a length that was not a multiple of 4 octets (RFC 7822 §7.5).
+    UnalignedExtFieldLength { pub field_type: u16, pub length: u16 }
+    /// Extension field declared length extended past the end of the packet buffer.
+    TruncatedExtField { pub field_type: u16, pub declared: u16, pub available: u64 }
+    /// Extension fields appeared in an NTPv3 packet (only NTPv4 supports RFC 7822 extensions).
+    ExtensionNotAllowedInV3
+    /// Trailing legacy MAC had an invalid length (must be 4B crypto-NAK, 12B DES, 20B MD5/AES-CMAC, or 24B SHA-1).
+    InvalidMacLength { pub length: u64 }
+    /// NTS Cookie Placeholder (0x0304) contained non-zero payload octets (RFC 8915 §5.5).
+    MalformedCookiePlaceholder
+    /// NTS Authenticator (0x0404) header or padded nonce/ciphertext lengths exceeded field bounds.
+    MalformedNtsAuthenticator { pub nonce_len: u16, pub ciphertext_len: u16, pub body_len: u64 }
+    /// Encoded extension field exceeded the 16-bit `Field Length` limit (`65532` aligned).
+    ExtFieldTooLarge { pub length: u64 }
+    /// Sub-second nanoseconds value was `>= 1_000_000_000`.
+    InvalidNanos { pub nanos: u32 }
+    /// Timestamp conversion overflowed `i64` nanoseconds or fell outside representable bounds.
+    TimestampOverflow
+    /// Writer operation violated packet open/closed state or attempted invalid sequencing.
+    InvalidWriterState
+    /// Checked integer arithmetic overflowed bounds.
+    IntegerOverflow
+}
+
+// ---------------------------------------------------------------------------
+// Checked Arithmetic, Alignment & Slice Utilities
+// ---------------------------------------------------------------------------
+
+/// Checked `u64` addition failing with `NtpError.IntegerOverflow`.
+@inline(always)
+pub fn checked_add_u64(a: u64, b: u64) -> u64 fails { NtpError } {
+    if b > std.u64.MAX - a {
+        fail .IntegerOverflow
+    }
+    a + b
+}
+
+/// Checked `u64` multiplication failing with `NtpError.IntegerOverflow`.
+@inline(always)
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { NtpError } {
+    if a == 0u64 || b == 0u64 {
+        return 0u64
+    }
+    if a > std.u64.MAX / b {
+        fail .IntegerOverflow
+    }
+    a * b
+}
+
+/// Rounds `n` up to the next multiple of 4 (overflow-checked).
+@inline(always)
+pub fn align4_u64(n: u64) -> u64 fails { NtpError } {
+    let rem: u64 = n & 3u64
+    if rem == 0u64 {
+        return n
+    }
+    checked_add_u64(n, 4u64 - rem)?
+}
+
+/// Rounds `n: u16` up to the next multiple of 4 as `u64`.
+@inline(always)
+pub fn align4_u16_to_u64(n: u16) -> u64 {
+    let v: u64 = n.to_u64()
+    (v + 3u64) & 0xFFFF_FFFF_FFFF_FFFCu64
+}
+
+/// Byte-for-byte equality over two slices (zero allocation).
+@inline(always)
+pub fn slice_eq(a: [u8], b: [u8]) -> bool {
+    let n: u64 = a.len()
+    if n != b.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Returns `true` if every byte in `buf` is `0u8` (zero allocation).
+@inline(always)
+pub fn slice_is_all_zero(buf: [u8]) -> bool {
+    let i: u64 = 0u64
+    let n: u64 = buf.len()
+    while i < n {
+        if buf[i] != 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Copies `src` into `dst[at .. at + src.len()]`. Caller guarantees bounds.
+@inline(always)
+pub fn slice_copy(mut dst: [u8], at: u64, src: [u8]) {
+    let i: u64 = 0u64
+    let n: u64 = src.len()
+    while i < n {
+        dst[at + i] = src[i]
+        i += 1u64
+    }
+}
+
+/// Zero-fills `count` bytes in `dst[at .. at + count]`. Caller guarantees bounds.
+@inline(always)
+pub fn slice_zero(mut dst: [u8], at: u64, count: u64) {
+    let i: u64 = 0u64
+    while i < count {
+        dst[at + i] = 0u8
+        i += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fast Big-Endian Wire Load / Store Helpers
+// ---------------------------------------------------------------------------
+
+/// Reads a big-endian 16-bit unsigned integer at `buf[at..at+2]`.
+@inline(always)
+pub fn read_u16_be(buf: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_be(buf, at)
+}
+
+/// Reads a big-endian 32-bit unsigned integer at `buf[at..at+4]`.
+@inline(always)
+pub fn read_u32_be(buf: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_be(buf, at)
+}
+
+/// Reads a big-endian 64-bit unsigned integer at `buf[at..at+8]`.
+@inline(always)
+pub fn read_u64_be(buf: [u8], at: u64) -> u64 {
+    std.bytes.load_u64_be(buf, at)
+}
+
+/// Stores a big-endian 16-bit unsigned integer at `dst[at..at+2]`.
+@inline(always)
+pub fn store_u16_be(mut dst: [u8], at: u64, v: u16) {
+    dst[at] = ((v >> 8u16) & 0xFFu16).to_u8()
+    dst[at + 1u64] = (v & 0xFFu16).to_u8()
+}
+
+/// Stores a big-endian 32-bit unsigned integer at `dst[at..at+4]`.
+@inline(always)
+pub fn store_u32_be(mut dst: [u8], at: u64, v: u32) {
+    dst[at] = ((v >> 24u32) & 0xFFu32).to_u8()
+    dst[at + 1u64] = ((v >> 16u32) & 0xFFu32).to_u8()
+    dst[at + 2u64] = ((v >> 8u32) & 0xFFu32).to_u8()
+    dst[at + 3u64] = (v & 0xFFu32).to_u8()
+}
+
+/// Stores a big-endian 64-bit unsigned integer at `dst[at..at+8]`.
+@inline(always)
+pub fn store_u64_be(mut dst: [u8], at: u64, v: u64) {
+    dst[at] = ((v >> 56u64) & 0xFFu64).to_u8()
+    dst[at + 1u64] = ((v >> 48u64) & 0xFFu64).to_u8()
+    dst[at + 2u64] = ((v >> 40u64) & 0xFFu64).to_u8()
+    dst[at + 3u64] = ((v >> 32u64) & 0xFFu64).to_u8()
+    dst[at + 4u64] = ((v >> 24u64) & 0xFFu64).to_u8()
+    dst[at + 5u64] = ((v >> 16u64) & 0xFFu64).to_u8()
+    dst[at + 6u64] = ((v >> 8u64) & 0xFFu64).to_u8()
+    dst[at + 7u64] = (v & 0xFFu64).to_u8()
+}

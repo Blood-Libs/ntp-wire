@@ -1,0 +1,477 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `parse_packet`,
+/// `ExtFieldIter`, `NtpPacketIter`, `SliceNtpWriter`, and RFC 5905 time/offset
+/// arithmetic, plus `std.Tape` property tests and zero-trap fuzzing.
+namespace ntp_wire
+
+// ---------------------------------------------------------------------------
+// 1. @budget(max_heap_allocs: 0) Proofs
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_parse_stream(stream: [u8]) -> u64 fails { NtpError } {
+    let it: NtpPacketIter = NtpPacketIter.new(stream)
+    let acc: u64 = 0u64
+    loop {
+        let .Some(pkt) = it.next()? else { break }
+        acc = acc
+            + pkt.header.leap.to_u8().to_u64()
+            + pkt.header.version.to_u8().to_u64()
+            + pkt.header.mode.to_u8().to_u64()
+            + pkt.header.stratum.to_u64()
+            + pkt.header.poll.to_u8().to_u64()
+            + pkt.header.precision.to_u8().to_u64()
+            + pkt.header.root_delay.to_raw().to_u64()
+            + pkt.header.root_dispersion.to_raw().to_u64()
+            + pkt.header.reference_id.to_u32_be().to_u64()
+            + pkt.header.reference_timestamp.to_raw()
+            + pkt.header.origin_timestamp.to_raw()
+            + pkt.header.receive_timestamp.to_raw()
+            + pkt.header.transmit_timestamp.to_raw()
+        let efit: ExtFieldIter = pkt.extensions()
+        loop {
+            let .Some(raw) = efit.next()? else { break }
+            acc = acc + raw.field_type_raw.to_u64() + raw.value.len()
+            match raw.decode()? {
+                .UniqueIdentifier { id } => { acc = acc + id.len() }
+                .NtsCookie { cookie } => { acc = acc + cookie.len() }
+                .NtsCookiePlaceholder { cookie_len } => { acc = acc + cookie_len.to_u64() }
+                .NtsAuthenticator(a) => {
+                    acc = acc + a.nonce_len.to_u64() + a.ciphertext_len.to_u64() + a.nonce.len() + a.ciphertext.len()
+                }
+                .NoOperation { payload, .. } => { acc = acc + payload.len() }
+                .Padding { wire_len } => { acc = acc + wire_len }
+                .Unknown { field_type, value } => { acc = acc + field_type.to_u64() + value.len() }
+            }
+        }
+        if pkt.mac is .Some(m) {
+            acc = acc + m.key_id.to_u64() + m.digest.len()
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_slice_writer_and_reparse() -> u64 fails { NtpError } {
+    let buf: [u8; 512] = [0u8; 512]
+    let w: SliceNtpWriter = SliceNtpWriter.new()
+    let hdr: NtpHeader = NtpHeader.client_request(.V4, 6i8, NtpTimestamp.new(3_999_123_456u32, 0x8000_0000u32))
+
+    // Packet 1: full NTS request
+    let uid: [u8; 32] = [0x12u8; 32]
+    let cookie: [u8; 48] = [0x34u8; 48]
+    let nonce: [u8; 16] = [0x56u8; 16]
+    let ct: [u8; 32] = [0x78u8; 32]
+    w.begin_packet(mut buf, hdr)?
+    w.push_unique_identifier(mut buf, uid)?
+    w.push_nts_cookie(mut buf, cookie)?
+    w.push_nts_cookie_placeholder(mut buf, 48u16)?
+    w.push_nts_authenticator(mut buf, nonce, ct)?
+    let n1: u64 = w.finish_packet(mut buf)?
+
+    // Packet 2: V4 + NoOp + 20B Legacy MAC
+    let start2: u64 = w.position()
+    let mac16: [u8; 16] = [0x9Au8; 16]
+    w.begin_packet(mut buf, hdr)?
+    w.push_no_operation(mut buf, [0x01u8; 12])?
+    w.push_legacy_mac(mut buf, 77u32, mac16)?
+    let n2: u64 = w.finish_packet(mut buf)?
+
+    let p1: NtpPacketView = parse_packet(buf[0u64..n1])?
+    let p2: NtpPacketView = parse_packet(buf[start2..start2 + n2])?
+    let acc: u64 = p1.ext_count + p2.ext_count + n1 + n2
+    let it: ExtFieldIter = p1.extensions()
+    loop {
+        let .Some(ef) = it.next_typed()? else { break }
+        match ef {
+            .NtsAuthenticator(a) => { acc = acc + a.nonce.len() + a.ciphertext.len() }
+            .UniqueIdentifier { id } => { acc = acc + id.len() }
+            .NtsCookie { cookie: c } => { acc = acc + c.len() }
+            .NtsCookiePlaceholder { cookie_len } => { acc = acc + cookie_len.to_u64() }
+            _ => ()
+        }
+    }
+    acc
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_time_and_sample_math() -> i64 fails { NtpError } {
+    let (t1, e1): (NtpTimestamp, i32) = NtpTimestamp.from_unix_nanos(1_798_704_000_000_000_000i64)
+    let (t2, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_nanos(1_798_704_000_050_000_000i64)
+    let (t3, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_nanos(1_798_704_000_052_000_000i64)
+    let (t4, _): (NtpTimestamp, i32) = NtpTimestamp.from_unix_nanos(1_798_704_000_042_000_000i64)
+    let rt: i64 = t1.to_unix_nanos(e1)?
+    let era: i32 = t1.infer_era(1_798_704_000i64)
+    let sample: NtpClockSample = compute_clock_sample(
+        t1, t2, t3, t4, -20i8, -20i8,
+        NtpShort.from_micros(10_000u64),
+        NtpShort.from_micros(2_000u64),
+    )
+    (rt - 1_798_704_000_000_000_000i64) + era.to_i64() + sample.offset.to_micros() + sample.delay.to_micros()
+}
+
+test "budget_zero_alloc_parse_and_ext_iter" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pbuf: [u8; 256] = [0u8; 256]
+    let w: SliceNtpWriter = SliceNtpWriter.new()
+
+    // Packet 1: NTS
+    let h1: NtpHeader = NtpHeader.client_request(.V4, 6i8, NtpTimestamp.new(3_999_000_001u32, 1u32))
+    w.begin_packet(mut pbuf, h1)?
+    w.push_unique_identifier(mut pbuf, [0xAAu8; 32])?
+    w.push_nts_cookie(mut pbuf, [0xBBu8; 48])?
+    w.push_nts_cookie_placeholder(mut pbuf, 48u16)?
+    w.push_nts_authenticator(mut pbuf, [0xCCu8; 16], [0xDDu8; 16])?
+    let n1: u64 = w.finish_packet(mut pbuf)?
+    stream.push_u16_le(n1.to_u16())
+    stream.push_bytes(pbuf[0u64..n1])
+
+    // Packet 2: KoD
+    w.reset()
+    let h2: NtpHeader = NtpHeader.kiss_response(h1, .Rate)
+    w.begin_packet(mut pbuf, h2)?
+    let n2: u64 = w.finish_packet(mut pbuf)?
+    stream.push_u16_le(n2.to_u16())
+    stream.push_bytes(pbuf[0u64..n2])
+
+    // Packet 3: V4 + SHA-1 MAC
+    w.reset()
+    w.begin_packet(mut pbuf, h1)?
+    w.push_legacy_mac(mut pbuf, 99u32, [0xEEu8; 20])?
+    let n3: u64 = w.finish_packet(mut pbuf)?
+    stream.push_u16_le(n3.to_u16())
+    stream.push_bytes(pbuf[0u64..n3])
+
+    let acc: u64 = zero_alloc_parse_stream(stream.view_of())?
+    assert acc != 0u64
+}
+
+test "budget_zero_alloc_slice_writer_roundtrip" {
+    let acc: u64 = zero_alloc_slice_writer_and_reparse()?
+    assert acc > 0u64
+}
+
+test "budget_zero_alloc_time_and_sample_math" {
+    let res: i64 = zero_alloc_time_and_sample_math()?
+    // offset = +30_000 us, delay = 40_000 us -> sum = 70_000 us
+    assert res == 70_000i64
+}
+
+// ---------------------------------------------------------------------------
+// 2. std.Tape Property Tests & Fuzz Zero-Traps
+// ---------------------------------------------------------------------------
+
+priv fn tape_u64(mut t: std.Tape) -> u64 {
+    let hi: u64 = t.pick(0x1_0000_0000u64)
+    let lo: u64 = t.pick(0x1_0000_0000u64)
+    (hi << 32u64) | lo
+}
+
+priv fn tape_header(mut t: std.Tape) -> NtpHeader {
+    let leap: LeapIndicator = LeapIndicator.from_bits(t.pick(4u64).to_u8())
+    let version: NtpVersion = if t.pick(2u64) == 0u64 { .V3 } else { .V4 }
+    let mode: NtpMode = NtpMode.from_bits(t.pick(8u64).to_u8())
+    let stratum: u8 = t.pick(256u64).to_u8()
+    let poll: i8 = t.pick(256u64).to_u8().to_i8()
+    let precision: i8 = t.pick(256u64).to_u8().to_i8()
+    let root_delay: NtpShort = NtpShort.from_raw(t.pick(0x1_0000_0000u64).to_u32())
+    let root_dispersion: NtpShort = NtpShort.from_raw(t.pick(0x1_0000_0000u64).to_u32())
+    let reference_id: ReferenceId = ReferenceId.from_u32_be(t.pick(0x1_0000_0000u64).to_u32())
+    NtpHeader {
+        leap,
+        version,
+        mode,
+        stratum,
+        poll,
+        precision,
+        root_delay,
+        root_dispersion,
+        reference_id,
+        reference_timestamp: NtpTimestamp.from_raw(tape_u64(mut t)),
+        origin_timestamp: NtpTimestamp.from_raw(tape_u64(mut t)),
+        receive_timestamp: NtpTimestamp.from_raw(tape_u64(mut t)),
+        transmit_timestamp: NtpTimestamp.from_raw(tape_u64(mut t)),
+    }
+}
+
+test "prop_header_wire_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let hdr: NtpHeader = tape_header(mut t)
+    let buf: [u8; 48] = [0u8; 48]
+    let n: u64 = write_packet_48(mut buf, hdr)?
+    assert n == 48u64
+
+    let nw: NtpWriter = NtpWriter.new()
+    nw.begin_packet(hdr)?
+    let _ = nw.finish_packet()?
+    assert slice_eq(buf, nw.view_of())
+
+    let pkt: NtpPacketView = parse_packet(buf)?
+    assert pkt.header == hdr
+    assert pkt.ext_count == 0u64 && !pkt.has_mac()
+}
+
+test "prop_nts_and_ext_fields_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let hdr0: NtpHeader = tape_header(mut t)
+    let hdr: NtpHeader = NtpHeader {
+        leap: hdr0.leap,
+        version: .V4,
+        mode: hdr0.mode,
+        stratum: hdr0.stratum,
+        poll: hdr0.poll,
+        precision: hdr0.precision,
+        root_delay: hdr0.root_delay,
+        root_dispersion: hdr0.root_dispersion,
+        reference_id: hdr0.reference_id,
+        reference_timestamp: hdr0.reference_timestamp,
+        origin_timestamp: hdr0.origin_timestamp,
+        receive_timestamp: hdr0.receive_timestamp,
+        transmit_timestamp: hdr0.transmit_timestamp,
+    }
+
+    let sbuf: [u8; 1024] = [0u8; 1024]
+    let sw: SliceNtpWriter = SliceNtpWriter.new()
+    let nw: NtpWriter = NtpWriter.new()
+    sw.begin_packet(mut sbuf, hdr)?
+    nw.begin_packet(hdr)?
+
+    let num_efs: u64 = t.pick(5u64) // 0..=4 extension fields
+    let payload_buf: [u8; 64] = [0u8; 64]
+    let nonce_buf: [u8; 24] = [0u8; 24]
+    let ct_buf: [u8; 40] = [0u8; 40]
+
+    let i: u64 = 0u64
+    while i < num_efs {
+        let kind: u64 = t.pick(6u64)
+        let plen: u64 = 1u64 + t.pick(48u64)
+        let j: u64 = 0u64
+        while j < plen {
+            payload_buf[j] = t.pick(256u64).to_u8()
+            j += 1u64
+        }
+        if kind == 0u64 {
+            sw.push_unique_identifier(mut sbuf, payload_buf[0u64..plen])?
+            nw.push_unique_identifier(payload_buf[0u64..plen])?
+        } else if kind == 1u64 {
+            sw.push_nts_cookie(mut sbuf, payload_buf[0u64..plen])?
+            nw.push_nts_cookie(payload_buf[0u64..plen])?
+        } else if kind == 2u64 {
+            let ph_len: u16 = (12u64 + t.pick(48u64)).to_u16()
+            sw.push_nts_cookie_placeholder(mut sbuf, ph_len)?
+            nw.push_nts_cookie_placeholder(ph_len)?
+        } else if kind == 3u64 {
+            let nl: u64 = 1u64 + t.pick(20u64)
+            let cl: u64 = 1u64 + t.pick(36u64)
+            let k: u64 = 0u64
+            while k < nl { nonce_buf[k] = t.pick(256u64).to_u8(); k += 1u64 }
+            let m: u64 = 0u64
+            while m < cl { ct_buf[m] = t.pick(256u64).to_u8(); m += 1u64 }
+            sw.push_nts_authenticator(mut sbuf, nonce_buf[0u64..nl], ct_buf[0u64..cl])?
+            nw.push_nts_authenticator(nonce_buf[0u64..nl], ct_buf[0u64..cl])?
+        } else if kind == 4u64 {
+            sw.push_no_operation(mut sbuf, payload_buf[0u64..plen])?
+            nw.push_no_operation(payload_buf[0u64..plen])?
+        } else {
+            let ftype: u16 = (0x1000u64 + t.pick(1000u64)).to_u16()
+            sw.push_ext_field(mut sbuf, ftype, payload_buf[0u64..plen])?
+            nw.push_ext_field(ftype, payload_buf[0u64..plen])?
+        }
+        i += 1u64
+    }
+
+    let mac_choice: u64 = t.pick(5u64)
+    let mac_buf: [u8; 20] = [0u8; 20]
+    let expect_mac: bool = mac_choice > 0u64
+    let mac_key: u32 = t.pick(0x1_0000_0000u64).to_u32()
+    if expect_mac {
+        let dlen: u64 = if mac_choice == 1u64 { 0u64 } else if mac_choice == 2u64 { 8u64 } else if mac_choice == 3u64 { 16u64 } else { 20u64 }
+        let d: u64 = 0u64
+        while d < dlen { mac_buf[d] = t.pick(256u64).to_u8(); d += 1u64 }
+        sw.push_legacy_mac(mut sbuf, mac_key, mac_buf[0u64..dlen])?
+        nw.push_legacy_mac(mac_key, mac_buf[0u64..dlen])?
+    }
+
+    let sn: u64 = sw.finish_packet(mut sbuf)?
+    let nn: u64 = nw.finish_packet()?
+    assert sn == nn
+    assert slice_eq(sbuf[0u64..sn], nw.view_of())
+
+    let pkt: NtpPacketView = parse_packet(sbuf[0u64..sn])?
+    assert pkt.header == hdr
+    assert pkt.ext_count == num_efs
+    assert pkt.has_mac() == expect_mac
+
+    let it: ExtFieldIter = pkt.extensions()
+    let seen: u64 = 0u64
+    loop {
+        let .Some(ef) = it.next()? else { break }
+        let _ = ef.decode()?
+        seen += 1u64
+    }
+    assert seen == num_efs
+}
+
+test "prop_timestamp_wrapping_algebra" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let ts1: NtpTimestamp = NtpTimestamp.from_raw(tape_u64(mut t))
+    let ts2: NtpTimestamp = NtpTimestamp.from_raw(tape_u64(mut t))
+    let d: NtpDuration = NtpDuration.from_raw(tape_u64(mut t).to_i64())
+
+    assert ts1.wrapping_add(d).diff(ts1) == d
+    assert ts1.wrapping_sub(d).wrapping_add(d) == ts1
+    let diff12: NtpDuration = ts1.diff(ts2)
+    let diff21: NtpDuration = ts2.diff(ts1)
+    if diff12.to_raw() != std.i64.MIN {
+        assert diff12.to_raw() == 0i64 - diff21.to_raw()
+    }
+}
+
+test "prop_unix_nanos_zero_error_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Span 1900..2200 in Unix seconds (~9.4e9 seconds), arbitrary subsec nanos
+    let sec_offset: i64 = t.pick(9_000_000_000u64).to_i64() - 2_000_000_000i64
+    let sub_ns: u32 = t.pick(1_000_000_000u64).to_u32()
+    let unix_ns: i64 = sec_offset * 1_000_000_000i64 + sub_ns.to_i64()
+
+    let (ts, era): (NtpTimestamp, i32) = NtpTimestamp.from_unix_nanos(unix_ns)
+    assert ts.to_unix_nanos(era)? == unix_ns
+    assert ts.infer_era(sec_offset) == era
+}
+
+test "prop_offset_delay_antisymmetry_and_no_overflow" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let t1: NtpTimestamp = NtpTimestamp.from_raw(tape_u64(mut t))
+    let t2: NtpTimestamp = NtpTimestamp.from_raw(tape_u64(mut t))
+    let t3: NtpTimestamp = NtpTimestamp.from_raw(tape_u64(mut t))
+    let t4: NtpTimestamp = NtpTimestamp.from_raw(tape_u64(mut t))
+
+    let sample: NtpClockSample = compute_clock_sample(
+        t1, t2, t3, t4,
+        -20i8, -20i8,
+        NtpShort.from_raw(t.pick(0x0010_0000u64).to_u32()),
+        NtpShort.from_raw(t.pick(0x0010_0000u64).to_u32()),
+    )
+    // Swapping client/server roles (t1<->t2, t4<->t3) negates offset (unless both diffs == i64::MIN)
+    let rev_off: NtpDuration = compute_offset(t2, t1, t4, t3)
+    if sample.offset.to_raw() != std.i64.MIN && rev_off.to_raw() != std.i64.MIN {
+        let d1: i64 = t2.diff(t1).raw
+        let d2: i64 = t3.diff(t4).raw
+        if d1 != std.i64.MIN && d2 != std.i64.MIN {
+            assert sample.offset.to_raw() == 0i64 - rev_off.to_raw()
+        }
+    }
+    assert sample.root_distance.to_raw() >= NTP_MINDISP_RAW
+}
+
+test "fuzz_parse_packet_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(200u64)
+    let buf: [u8; 200] = [0u8; 200]
+    let i: u64 = 0u64
+    while i < len {
+        buf[i] = t.pick(256u64).to_u8()
+        i += 1u64
+    }
+    // Half the time bias byte 0 to a valid NTPv3/NTPv4 header to exercise deep EF/MAC parsing
+    if len > 0u64 && t.pick(2u64) == 1u64 {
+        let ver: u8 = if t.pick(4u64) == 0u64 { 3u8 } else { 4u8 }
+        buf[0] = (buf[0] & 0xC7u8) | (ver << 3u8)
+    }
+
+    let ok: bool = try {
+        let pkt: NtpPacketView = parse_packet(buf[0u64..len])?
+        let it: ExtFieldIter = pkt.extensions()
+        loop {
+            let .Some(raw) = it.next()? else { break }
+            let _ = raw.decode()?
+        }
+        true
+    } catch {
+        NtpError.Truncated { .. }
+        | NtpError.BufferTooSmall { .. }
+        | NtpError.UnsupportedVersion { .. }
+        | NtpError.InvalidLeapIndicator { .. }
+        | NtpError.InvalidMode { .. }
+        | NtpError.InvalidExtFieldLength { .. }
+        | NtpError.UnalignedExtFieldLength { .. }
+        | NtpError.TruncatedExtField { .. }
+        | NtpError.ExtensionNotAllowedInV3
+        | NtpError.InvalidMacLength { .. }
+        | NtpError.MalformedCookiePlaceholder
+        | NtpError.MalformedNtsAuthenticator { .. }
+        | NtpError.ExtFieldTooLarge { .. }
+        | NtpError.InvalidNanos { .. }
+        | NtpError.TimestampOverflow
+        | NtpError.InvalidWriterState
+        | NtpError.IntegerOverflow => true,
+    }
+    assert ok
+}
+
+test "fuzz_stream_iter_arbitrary_bytes_zero_traps" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(180u64)
+    let buf: [u8; 180] = [0u8; 180]
+    let i: u64 = 0u64
+    while i < len {
+        buf[i] = t.pick(256u64).to_u8()
+        i += 1u64
+    }
+    let slice: [u8] = buf[0u64..len]
+
+    let ok1: bool = try {
+        let it: NtpPacketIter = NtpPacketIter.new(slice)
+        loop {
+            let .Some(_) = it.next()? else { break }
+        }
+        true
+    } catch {
+        NtpError.Truncated { .. }
+        | NtpError.BufferTooSmall { .. }
+        | NtpError.UnsupportedVersion { .. }
+        | NtpError.InvalidLeapIndicator { .. }
+        | NtpError.InvalidMode { .. }
+        | NtpError.InvalidExtFieldLength { .. }
+        | NtpError.UnalignedExtFieldLength { .. }
+        | NtpError.TruncatedExtField { .. }
+        | NtpError.ExtensionNotAllowedInV3
+        | NtpError.InvalidMacLength { .. }
+        | NtpError.MalformedCookiePlaceholder
+        | NtpError.MalformedNtsAuthenticator { .. }
+        | NtpError.ExtFieldTooLarge { .. }
+        | NtpError.InvalidNanos { .. }
+        | NtpError.TimestampOverflow
+        | NtpError.InvalidWriterState
+        | NtpError.IntegerOverflow => true,
+    }
+    assert ok1
+
+    let ok2: bool = try {
+        let fit: NtpFixedPacketIter = NtpFixedPacketIter.new(slice)
+        loop {
+            let .Some(_) = fit.next()? else { break }
+        }
+        true
+    } catch {
+        NtpError.Truncated { .. }
+        | NtpError.UnsupportedVersion { .. }
+        | NtpError.InvalidLeapIndicator { .. }
+        | NtpError.InvalidMode { .. }
+        | NtpError.BufferTooSmall { .. }
+        | NtpError.InvalidExtFieldLength { .. }
+        | NtpError.UnalignedExtFieldLength { .. }
+        | NtpError.TruncatedExtField { .. }
+        | NtpError.ExtensionNotAllowedInV3
+        | NtpError.InvalidMacLength { .. }
+        | NtpError.MalformedCookiePlaceholder
+        | NtpError.MalformedNtsAuthenticator { .. }
+        | NtpError.ExtFieldTooLarge { .. }
+        | NtpError.InvalidNanos { .. }
+        | NtpError.TimestampOverflow
+        | NtpError.InvalidWriterState
+        | NtpError.IntegerOverflow => true,
+    }
+    assert ok2
+}
