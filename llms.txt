@@ -1,0 +1,26 @@
+# ntp-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc RFC 5905 NTPv3/NTPv4, RFC 7822 Extension Fields & RFC 8915 NTS wire codec: Q32.32/Q16.16 time, offset/delay math, KoD & SliceNtpWriter
+
+- Version: v0.1.0
+- Package name: ntp_wire
+- Install: `blood pkg add github:Blood-Libs/ntp-wire@v0.1.0 --name ntp_wire`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/ntp-wire
+- Docs: https://blood-libs.github.io/ntp-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.098 ms vs Rust 0.097 ms (0.99x Rust/Blood)
+- WASM32: Blood 0.101 ms vs Rust 0.106 ms
+- Native ELF: Blood 144.6 KiB vs Rust 298.4 KiB (-52%)
+- Peak RSS: Blood 2096 KiB vs Rust 2240 KiB (-6%)
+
+## Modules (5 source files, 4590 LOC, 26 pub fn)
+- `error.blood` (193 LOC, 14 pub fn, 1 pub types)
+- `ext.blood` (566 LOC, 2 pub fn, 28 pub types)
+- `packet.blood` (733 LOC, 0 pub fn, 14 pub types)
+- `time.blood` (965 LOC, 7 pub fn, 12 pub types)
+- `writer.blood` (674 LOC, 3 pub fn, 2 pub types)
